@@ -123,7 +123,7 @@ The sound enhancements change only what you hear; the game runs the same with th
 : On by default. In two-player co-op the picture zooms in a little while the players are close together and out while they are far apart; only the picture changes. Not on Android.
 
 **Smooth Animation**
-: On by default. Many animations the game draws in a few steps move smoothly instead. Drawing only: the game is unchanged. Drawn by the GPU renderer (greyed out without it); without a texture pack (and with no upscaler or CRT shader) the picture is drawn 4 times as tall while one of these shows. `--smooth-animation` turns it on for one run. By stage:
+: On by default. Many animations the game draws in a few steps move smoothly instead. Drawing only: the game is unchanged. Drawn by the GPU renderer (greyed out without it); without a texture pack (and with no upscaler or CRT shader) the picture is drawn 4 times as tall while one of these shows (2 times on older and lower-end Android devices). `--smooth-animation` turns it on for one run. By stage:
   - Stage 2: the giant apple rolls as one picture, turning smoothly.
   - Stage 5: the boss, the old oak tree, rolls smoothly.
   - Stage 6: the jack-in-the-boxes sway on their springs, the pinwheels spin, the bells swing, the white flowers bob, the flower buds open and close and the window shutters swing open.
@@ -231,4 +231,5 @@ These apply to one run only and don't change the saved settings.
 | `--stage N` | Start the first level at stage N ([Stages](stages.md)) |
 | `--show-state` | The current `GameState` in the window title |
 | `--no-native` | Run the game's code on the interpreter instead of the translator ([Native code](native.md)) |
+| `--vdp-threads N` | Threads that help the CPU renderer draw lines (when the GPU renderer isn't drawing): 0 for none; by default one less than the processor's cores, at most 7 |
 | `--console` | Windows: also show a terminal with the port's messages |

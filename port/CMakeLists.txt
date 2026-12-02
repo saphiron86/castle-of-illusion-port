@@ -165,12 +165,6 @@ if(ANDROID)
     # Swappy, the Android Games SDK's frame pacing (a Gradle dependency, through Prefab).
     find_package(games-frame-pacing REQUIRED CONFIG)
     target_link_libraries(coi PRIVATE log android EGL games-frame-pacing::swappy_static)
-    # The performance log (frame rates, CPU and GPU time, every 2 s to adb logcat -s COI): off
-    # in releases.
-    option(COI_TIMING_LOG "Log Android performance figures" OFF)
-    if(COI_TIMING_LOG)
-        target_compile_definitions(coi PRIVATE COI_TIMING_LOG)
-    endif()
 else()
     add_executable(coi ${PORT_SOURCES} $<$<BOOL:${WIN32}>:icon/coi.rc>)
     set_target_properties(coi PROPERTIES WIN32_EXECUTABLE TRUE)    # no terminal window; --console shows one
@@ -180,9 +174,15 @@ else()
         target_link_options(coi PRIVATE -static-libstdc++ -static-libgcc)
     endif()
 endif()
+# The performance log (frame rates, CPU and GPU time, every 2 s: adb logcat -s COI on Android,
+# the console elsewhere): off in releases.
+option(COI_TIMING_LOG "Log performance figures" OFF)
+if(COI_TIMING_LOG)
+    target_compile_definitions(coi PRIVATE COI_TIMING_LOG)
+endif()
 # The version the update check compares with GitHub's newest release (keep it in step with
 # versionName in android/app/build.gradle).
-target_compile_definitions(coi PRIVATE COI_VERSION="0.7.0-beta")
+target_compile_definitions(coi PRIVATE COI_VERSION="0.7.5-beta")
 if(WIN32)
     target_link_libraries(coi PRIVATE winhttp)
 endif()

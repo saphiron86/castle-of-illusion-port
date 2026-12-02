@@ -383,18 +383,59 @@ vec4 layer_key(sampler2D s, vec2 t)
 #define texture(s, t) layer_key(s, t)
 )";
 
-// Combines a layer's hqx colour (premultiplied) and alpha into one premultiplied picture,
-// keeping the layer's own pixels opaque: there the colour is the blend of the layer's
-// opaque pixels alone.
-const char* kLayerMergeShader = R"(#version 330 core
+// A layer's second hqx pass: hqx-pass2.glsl's blend (libretro glsl-shaders, LGPL 2.1 or later)
+// of the layer's colour and alpha together, into one texture (the colour in RGB, the alpha in A),
+// in one pass. (Each of the three passes this replaced, the colour, the alpha and the merge,
+// ran at the output size; the colour and alpha were stored in two textures. Merging in this
+// pass too would need the texture's own rounding to 8 bits between, which a shader can't
+// copy exactly: hqx's blends often land on exact halves.)
+const char* kHqxLayerBlend = R"(#version 330 core
+in vec4 TEX0;
 out vec4 frag;
-uniform sampler2D color, alpha, source;
+uniform vec2 TextureSize;
+uniform float SCALE;
+uniform sampler2D Texture;      // pass 1's patterns
+uniform sampler2D LUT;
+uniform sampler2D OrigTexture;  // the layer
+void main()
+{
+    vec4 SourceSize = vec4(TextureSize, 1.0 / TextureSize);
+    vec2 fp = fract(TEX0.xy * SourceSize.xy);
+    vec2 quad = sign(-0.5 + fp);
+    float dx = SourceSize.z;
+    float dy = SourceSize.w;
+    vec4 p1 = texture(OrigTexture, TEX0.xy);
+    vec4 p2 = texture(OrigTexture, TEX0.xy + vec2(dx, dy) * quad);
+    vec4 p3 = texture(OrigTexture, TEX0.xy + vec2(dx, 0.0) * quad);
+    vec4 p4 = texture(OrigTexture, TEX0.xy + vec2(0.0, dy) * quad);
+    vec2 index = texture(Texture, TEX0.xy).xy * vec2(255.0, 15.0 * (SCALE * SCALE));
+    index.y += dot(floor(fp * SCALE), vec2(1.0, SCALE));
+    vec2 step = 1.0 / vec2(256.0, 16.0 * (SCALE * SCALE));
+    vec2 offset = step / 2.0;
+    vec4 weights = texture(LUT, index * step + offset);
+    float sum = dot(weights, vec4(1.0));
+    vec4 tmp = vec4(float((weights/sum).x), float((weights/sum).y), float((weights/sum).z), float((weights/sum).w));
+    vec4 res = tmp.x * p1;
+    res = res + tmp.y * p2;
+    res = res + tmp.z * p3;
+    res = res + tmp.w * p4;
+    frag = res;
+}
+)";
+
+// Combines kHqxLayerBlend's colour (premultiplied) and alpha into one premultiplied picture,
+// keeping the layer's own pixels opaque: there the colour is the blend of the layer's opaque
+// pixels alone.
+const char* kLayerMergeBlend = R"(#version 330 core
+out vec4 frag;
+uniform sampler2D blend, source;
 uniform int scale;
 void main()
 {
     ivec2 p = ivec2(gl_FragCoord.xy);
-    vec3 c = texelFetch(color, p, 0).rgb;
-    float a = texelFetch(alpha, p, 0).r;
+    vec4 t = texelFetch(blend, p, 0);
+    vec3 c = t.rgb;
+    float a = t.a;
     vec4 own = texelFetch(source, p / scale, 0);
     if (own.a > 0.5)
         frag = vec4(a > 0.0 ? min(c / a, vec3(1.0)) : own.rgb, 1.0);
@@ -418,6 +459,7 @@ uniform vec2 picture;         // game pixels across and lines
 uniform float margin;         // game pixels beyond the picture on each side of the layers
 uniform vec2 clip;            // the game pixels shown across, [x, y); black outside
 uniform float scanlines;
+uniform int clear;           // bit i: layer i is clear; bits 7 and 8: water0 and water1
 
 vec3 over(vec3 under, sampler2D layer, float x, float y)
 {
@@ -439,15 +481,16 @@ void main()
     int row = int(min(y, picture.y - 1.0));
     vec4 s = texelFetch(shifts, ivec2(row, 0), 0);
     vec3 c = texelFetch(backdrop, ivec2(row, 0), 0).rgb;
-    c = over(c, layer0, x - s.z, y);      // plane B, low
-    c = over(c, layer1, x - s.x, y);      // plane A, low
-    c = over(c, water0, x - s.x, y);      // its water
-    c = over(c, layer2, x - s.y, y);      // sprites, low
-    c = over(c, layer3, x - s.z, y);      // plane B, high
-    c = over(c, layer4, x - s.x, y);      // plane A, high
-    c = over(c, water1, x - s.x, y);      // its water
-    c = over(c, layer5, x - s.w, y);      // sprites moving with the background camera
-    c = over(c, layer6, x - s.y, y);      // sprites, high
+    // (A clear layer leaves c as it is, so those in `clear` are not read.)
+    if ((clear & 1) == 0) c = over(c, layer0, x - s.z, y);      // plane B, low
+    if ((clear & 2) == 0) c = over(c, layer1, x - s.x, y);      // plane A, low
+    if ((clear & 128) == 0) c = over(c, water0, x - s.x, y);    // its water
+    if ((clear & 4) == 0) c = over(c, layer2, x - s.y, y);      // sprites, low
+    if ((clear & 8) == 0) c = over(c, layer3, x - s.z, y);      // plane B, high
+    if ((clear & 16) == 0) c = over(c, layer4, x - s.x, y);     // plane A, high
+    if ((clear & 256) == 0) c = over(c, water1, x - s.x, y);    // its water
+    if ((clear & 32) == 0) c = over(c, layer5, x - s.w, y);     // sprites moving with the background camera
+    if ((clear & 64) == 0) c = over(c, layer6, x - s.y, y);     // sprites, high
     frag = vec4(c * shade, 1.0);
 }
 )";
@@ -805,8 +848,9 @@ bool Display::init_hqx()
     hqx_pass1_layer = link(kHqxVertexShader, (std::string(kHqxLayerKey) + pass1).c_str());
     hqx_pass2 = link(kHqxVertexShader, (fragment + "#define PARAMETER_UNIFORM\n" + pass2).c_str());
     composite = link(kVertexShader, (std::string("#version 330 core\n") + kScanlines + kZoom + kCompositeShader).c_str());
-    layer_merge = link(kVertexShader, kLayerMergeShader);
-    if (!hqx_pass1 || !hqx_pass1_layer || !hqx_pass2 || !composite || !layer_merge)
+    hqx_layer_blend = link(kHqxVertexShader, kHqxLayerBlend);
+    layer_merge_blend = link(kVertexShader, kLayerMergeBlend);
+    if (!hqx_pass1 || !hqx_pass1_layer || !hqx_pass2 || !composite || !hqx_layer_blend || !layer_merge_blend)
         return false;
     const struct { const unsigned char* png; size_t size; } tables[3] = {
         {kHq2xLut, sizeof(kHq2xLut)}, {kHq3xLut, sizeof(kHq3xLut)}, {kHq4xLut, sizeof(kHq4xLut)}};
@@ -828,7 +872,7 @@ bool Display::init_hqx()
 }
 
 // (Re)creates a target's textures for a width x height source at the given scale.
-bool Display::hqx_resize(HqxTarget& t, int width, int height, int scale, bool alpha)
+bool Display::hqx_resize(HqxTarget& t, int width, int height, int scale)
 {
     if (width == t.width && height == t.height && scale == t.scale)
         return true;
@@ -837,14 +881,9 @@ bool Display::hqx_resize(HqxTarget& t, int width, int height, int scale, bool al
         t.color = new_texture(GL_LINEAR);
         glGenFramebuffers(1, &t.index_fbo);
         glGenFramebuffers(1, &t.color_fbo);
-        if (alpha) {
-            t.alpha = new_texture(GL_LINEAR);
-            glGenFramebuffers(1, &t.alpha_fbo);
-        }
     }
     bool ok = render_target(t.index_fbo, t.index, width, height)
-           && render_target(t.color_fbo, t.color, width * scale, height * scale)
-           && (!alpha || render_target(t.alpha_fbo, t.alpha, width * scale, height * scale));
+           && render_target(t.color_fbo, t.color, width * scale, height * scale);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (!ok) {
         std::fprintf(stderr, "hqx: could not set up its framebuffers; drawing without it.\n");
@@ -859,18 +898,15 @@ bool Display::hqx_resize(HqxTarget& t, int width, int height, int scale, bool al
 
 void Display::hqx_free(HqxTarget& t)
 {
-    for (GLuint* tex : {&t.index, &t.color, &t.alpha})
+    for (GLuint* tex : {&t.index, &t.color})
         if (*tex) glDeleteTextures(1, tex), *tex = 0;
-    for (GLuint* f : {&t.index_fbo, &t.color_fbo, &t.alpha_fbo})
+    for (GLuint* f : {&t.index_fbo, &t.color_fbo})
         if (*f) glDeleteFramebuffers(1, f), *f = 0;
     t.width = t.height = t.scale = 0;
 }
 
-// Runs the two hqx passes over `source` into t.color (and, for a layer, its alpha into
-// t.alpha, by running the second pass again on the source's alpha). `rgba_source`: the source
-// is a texture already in R, G, B order (the GPU VDP's layers), which must not get the red and
-// blue swap of the port's own pixel textures back after the alpha pass.
-void Display::hqx_run(HqxTarget& t, GLuint pass1, GLuint source, bool alpha, bool rgba_source)
+// Runs the two hqx passes over `source` (a whole frame) into t.color.
+void Display::hqx_run(HqxTarget& t, GLuint pass1, GLuint source)
 {
     const int width = t.width, height = t.height, scale = t.scale;
     glBindVertexArray(vao);
@@ -898,17 +934,68 @@ void Display::hqx_run(HqxTarget& t, GLuint pass1, GLuint source, bool alpha, boo
     glBindTexture(GL_TEXTURE_2D, source);
     glBindFramebuffer(GL_FRAMEBUFFER, t.color_fbo);
     glDrawArrays(GL_TRIANGLES, 0, 3);
-    if (alpha) {
-        // The same blend of the alpha channel, read as grey.
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_ALPHA);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_ALPHA);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_ALPHA);
-        glBindFramebuffer(GL_FRAMEBUFFER, t.alpha_fbo);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, rgba_source ? GL_RED : kSwizzleRed);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, rgba_source ? GL_BLUE : kSwizzleBlue);
+    glBindVertexArray(0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+// A layer through hqx into `fbo` (its merged picture, t.scale times the size): the patterns,
+// kHqxLayerBlend into t.color, then kLayerMergeBlend. `area` (left, top, right, bottom in source
+// texels, as clean_edge_run's) limits the work to where the layer may have pixels, with the
+// rest cleared, which is what hqx gives there anyway (every pixel it reads there is clear).
+void Display::hqx_layer(HqxTarget& t, GLuint source, GLuint fbo, const int* area)
+{
+    const int width = t.width, height = t.height, scale = t.scale;
+    const bool part = area && (area[0] > 0 || area[1] > 0 || area[2] < width || area[3] < height);
+    glBindVertexArray(vao);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.index_fbo);
+    glViewport(0, 0, width, height);
+    if (part) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(area[0], area[1], area[2] - area[0], area[3] - area[1]);
     }
+    glUseProgram(hqx_pass1_layer);
+    glUniform2f(glGetUniformLocation(hqx_pass1_layer, "TextureSize"), (float)width, (float)height);
+    glUniform1i(glGetUniformLocation(hqx_pass1_layer, "Texture"), 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, source);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    // The blend, where the layer has pixels (the merge reads no further).
+    glBindFramebuffer(GL_FRAMEBUFFER, t.color_fbo);
+    glViewport(0, 0, width * scale, height * scale);
+    if (part)
+        glScissor(area[0] * scale, area[1] * scale, (area[2] - area[0]) * scale, (area[3] - area[1]) * scale);
+    glUseProgram(hqx_layer_blend);
+    auto loc = [this](const char* name) { return glGetUniformLocation(hqx_layer_blend, name); };
+    glUniform2f(loc("TextureSize"), (float)width, (float)height);
+    glUniform1f(loc("SCALE"), (float)scale);
+    glUniform1i(loc("Texture"), 0);
+    glUniform1i(loc("LUT"), 1);
+    glUniform1i(loc("OrigTexture"), 2);
+    glBindTexture(GL_TEXTURE_2D, t.index);
+    glActiveTexture(GL_TEXTURE0 + 1);
+    glBindTexture(GL_TEXTURE_2D, hqx_lut[scale - 2]);
+    glActiveTexture(GL_TEXTURE0 + 2);
+    glBindTexture(GL_TEXTURE_2D, source);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    // The merge into the layer's picture, clear outside the area.
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    if (part) {
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_SCISSOR_TEST);
+    }
+    glUseProgram(layer_merge_blend);
+    glUniform1i(glGetUniformLocation(layer_merge_blend, "blend"), 0);
+    glUniform1i(glGetUniformLocation(layer_merge_blend, "source"), 2);
+    glUniform1i(glGetUniformLocation(layer_merge_blend, "scale"), scale);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, t.color);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_SCISSOR_TEST);
     glBindVertexArray(0);
     glActiveTexture(GL_TEXTURE0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1044,7 +1131,8 @@ void Display::shutdown()
         if (c.fbo) glDeleteFramebuffers(1, &c.fbo);
         c = CleanCodes();
     }
-    for (GLuint* p : {&hqx_pass1, &hqx_pass1_layer, &hqx_pass2, &composite, &layer_merge, &clean_edge, &clean_edge_draw})
+    for (GLuint* p : {&hqx_pass1, &hqx_pass1_layer, &hqx_pass2, &composite, &hqx_layer_blend, &layer_merge_blend, &clean_edge,
+                      &clean_edge_draw})
         if (*p) glDeleteProgram(*p), *p = 0;
     hqx_ready = false;
 }
@@ -1075,9 +1163,9 @@ void Display::draw(const uint32_t* pixels, int width, int height, int logical_wi
 
     // hqx works on whole game pixels, so not on the finer texels of smooth scrolling.
     const bool use_hqx = hqx >= 2 && hqx <= 4 && hqx_ready && !crt.enabled && width == logical_width
-                         && hqx_resize(hqx_flat, width, height, hqx, false);
+                         && hqx_resize(hqx_flat, width, height, hqx);
     if (use_hqx)
-        hqx_run(hqx_flat, hqx_pass1, frame, false);
+        hqx_run(hqx_flat, hqx_pass1, frame);
     const int clean_scale = clean_edge_scale(logical_width, height);
     bool use_clean = hqx == kCleanEdge && clean_edge && !crt.enabled && width == logical_width;
     if (use_clean && (clean_flat_width != width * clean_scale || clean_flat_height != height * clean_scale)) {
@@ -1203,7 +1291,9 @@ bool Display::draw_layers(const LayeredFrame& f, int scanlines, int hqx)
         // around a layer's pixels (as far as its slices reach, two texels) when they don't
         // fill it (sprites, a strip of ground).
         int area[4] = {f.width, f.height, 0, 0};    // left, top, right, bottom (exclusive)
-        if (f.textures)                             // (the whole layer)
+        if (f.textures && (f.has_area >> i & 1))  // (where the GPU renderer's capture says)
+            std::copy_n(f.areas[i], 4, area);
+        else if (f.textures)                        // (the whole layer)
             area[0] = area[1] = 0, area[2] = f.width, area[3] = f.height;
         for (int y = 0; !f.textures && y < f.height; y++) {
             const uint32_t* row = f.layers[i] + (size_t)y * f.width;
@@ -1235,11 +1325,8 @@ bool Display::draw_layers(const LayeredFrame& f, int scanlines, int hqx)
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.width, f.height, kPixelFormat, GL_UNSIGNED_BYTE, f.layers[i]);
             }
         }
-        if (!clean && !empty) {
-            if (!hqx_resize(l.hqx, f.width, f.height, hqx, true))
-                return false;
-            hqx_run(l.hqx, hqx_pass1_layer, source, true, f.textures != nullptr);
-        }
+        if (!clean && !empty && !hqx_resize(l.hqx, f.width, f.height, hqx))
+            return false;
         if (l.merged_width != f.width * scale || l.merged_height != f.height * scale) {
             if (!l.merged) {
                 l.merged = new_texture(GL_LINEAR);
@@ -1269,24 +1356,7 @@ bool Display::draw_layers(const LayeredFrame& f, int scanlines, int hqx)
             clean_edge_run(source, f.width, f.height, scale, l.merged_fbo, false, clean_codes[i], area);
             continue;
         }
-        glBindFramebuffer(GL_FRAMEBUFFER, l.merged_fbo);
-        glViewport(0, 0, f.width * hqx, f.height * hqx);
-        glUseProgram(layer_merge);
-        glUniform1i(glGetUniformLocation(layer_merge, "color"), 0);
-        glUniform1i(glGetUniformLocation(layer_merge, "alpha"), 1);
-        glUniform1i(glGetUniformLocation(layer_merge, "source"), 2);
-        glUniform1i(glGetUniformLocation(layer_merge, "scale"), hqx);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, l.hqx.color);
-        glActiveTexture(GL_TEXTURE0 + 1);
-        glBindTexture(GL_TEXTURE_2D, l.hqx.alpha);
-        glActiveTexture(GL_TEXTURE0 + 2);
-        glBindTexture(GL_TEXTURE_2D, source);
-        glBindVertexArray(vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glBindVertexArray(0);
-        glActiveTexture(GL_TEXTURE0);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        hqx_layer(l.hqx, source, l.merged_fbo, area);
     }
     if (!line_shifts) {
         line_shifts = new_texture(GL_NEAREST);
@@ -1342,6 +1412,12 @@ bool Display::draw_layers(const LayeredFrame& f, int scanlines, int hqx)
     }
     glUniform2f(loc("picture"), (float)logical_width, (float)f.height);
     glUniform1f(loc("margin"), (float)f.margin);
+    int clear = 0;
+    for (int i = 0; i < kLayers; i++)
+        clear |= layers[i].cleared ? 1 << i : 0;
+    for (int i = 0; i < 2; i++)
+        clear |= !f.water_textures && !f.water[i] ? 1 << (7 + i) : 0;
+    glUniform1i(loc("clear"), clear);
     glUniform2f(loc("clip"), (float)f.clip_left, (float)f.clip_right);
     glUniform1f(loc("scanlines"), std::clamp(scanlines, 0, 100) / 100.0f);
     glUniform4f(loc("zoom"), zoom.left, zoom.top, zoom.on() ? zoom.width : 0.0f, zoom.height);
@@ -1361,14 +1437,25 @@ bool Display::read_picture(std::vector<uint8_t>& rgb, int& width, int& height)
     width = picture_w, height = picture_h;
     if (width <= 0 || height <= 0)
         return false;
-    std::vector<uint8_t> bottom_up((size_t)width * height * 3);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(picture_x, picture_y, width, height, GL_RGB, GL_UNSIGNED_BYTE, bottom_up.data());
-    rgb.resize(bottom_up.size());
-    for (int y = 0; y < height; y++)
-        std::copy_n(&bottom_up[(size_t)(height - 1 - y) * width * 3], width * 3, &rgb[(size_t)y * width * 3]);
+    read_rgb(picture_x, picture_y, width, height, rgb);
     return true;
+}
+
+// The window's pixels in (x, y, width, height), top row first, as RGB. Read as RGBA, the one
+// format OpenGL ES guarantees for glReadPixels (GL_RGB fails there and leaves the buffer black).
+void Display::read_rgb(int x, int y, int width, int height, std::vector<uint8_t>& rgb)
+{
+    std::vector<uint8_t> bottom_up((size_t)width * height * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, bottom_up.data());
+    rgb.resize((size_t)width * height * 3);
+    for (int row = 0; row < height; row++) {
+        const uint8_t* in = &bottom_up[(size_t)(height - 1 - row) * width * 4];
+        uint8_t* out = &rgb[(size_t)row * width * 3];
+        for (int i = 0; i < width; i++)
+            out[i * 3] = in[i * 4], out[i * 3 + 1] = in[i * 4 + 1], out[i * 3 + 2] = in[i * 4 + 2];
+    }
 }
 
 #ifndef GL_RGB8
@@ -1397,11 +1484,6 @@ void Display::free_texture(unsigned t)
 bool Display::read_window(std::vector<uint8_t>& rgb, int& width, int& height)
 {
     SDL_GetWindowSizeInPixels(window, &width, &height);
-    std::vector<uint8_t> bottom_up((size_t)width * height * 3);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, bottom_up.data());
-    rgb.resize(bottom_up.size());
-    for (int y = 0; y < height; y++)
-        std::copy_n(&bottom_up[(size_t)(height - 1 - y) * width * 3], width * 3, &rgb[(size_t)y * width * 3]);
+    read_rgb(0, 0, width, height, rgb);
     return true;
 }

@@ -20,6 +20,8 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include "rom_file.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -906,8 +908,10 @@ fs::path find_rom(const fs::path& base)
     for (const fs::path& dir : {base / ".." / "rom", base / "rom", fs::path("rom"), fs::path("..") / "rom"}) {
         std::error_code e;
         for (fs::directory_iterator it(dir, e), end; !e && it != end; it.increment(e)) {
-            const std::string ext = it->path().extension().string();
-            if ((ext == ".bin" || ext == ".md" || ext == ".gen" || ext == ".smd") && fs::file_size(it->path(), e) == 512 * 1024)
+            // (the files coi reads, rom_file.h: a plain 512 KB ROM, or an .smd dump with its header)
+            const auto size = fs::file_size(it->path(), e);
+            if (rom_file::known_extension(it->path().extension().string())
+                && (size == rom_file::kRomSize || size == rom_file::kSmdHeader + rom_file::kRomSize))
                 return fs::absolute(it->path());
         }
     }

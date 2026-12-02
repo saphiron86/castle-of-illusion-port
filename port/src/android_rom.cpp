@@ -13,10 +13,9 @@
 #include <fstream>
 #include <string>
 
-namespace {
+#include "rom_file.h"
 
-constexpr size_t kRomSize = 0x80000;
-constexpr Uint32 kUsCrc32 = 0xBA4E9FD0;             // the US Genesis release (rom/README.md)
+namespace {
 
 struct Choice {
     SDL_AtomicInt done;
@@ -51,7 +50,7 @@ std::vector<uint8_t> android_pick_rom()
 {
     SDL_InitSubSystem(SDL_INIT_VIDEO);              // for the picker's events; main's SDL_Init adds to it
     const char* message =
-        "Castle of Illusion needs your own dump of the US Genesis cartridge: a 512 KB .bin file.\n\n"
+        "Castle of Illusion needs your own dump of the US Genesis cartridge: a .bin, .gen, .md or .smd file.\n\n"
         "Choose it on the next screen. The app keeps a copy, so you only do this once.";
     for (;;) {
         if (ask(SDL_MESSAGEBOX_INFORMATION, message, {"Choose ROM", "Quit"}) != 0)
@@ -68,21 +67,24 @@ std::vector<uint8_t> android_pick_rom()
 
         size_t size = 0;
         void* data = SDL_LoadFile(choice.uri.c_str(), &size);
-        std::vector<uint8_t> rom;
+        std::vector<uint8_t> file;
         if (data)
-            rom.assign(static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + size);
+            file.assign(static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + size);
         SDL_free(data);
-        if (rom.size() != kRomSize) {
-            message = data ? "That file isn't a 512 KB ROM. Choose your dump of the US Genesis cartridge (a .bin file)."
-                           : "That file couldn't be read. Choose your dump of the US Genesis cartridge (a .bin file).";
+        const std::vector<uint8_t> rom = rom_file::to_plain(file);    // (an .smd dump put in order)
+        if (rom.empty()) {
+            message = data ? "That file isn't this game's ROM. Choose your dump of the US Genesis cartridge "
+                             "(a .bin, .gen, .md or .smd file)."
+                           : "That file couldn't be read. Choose your dump of the US Genesis cartridge "
+                             "(a .bin, .gen, .md or .smd file).";
             continue;
         }
-        if (SDL_crc32(0, rom.data(), rom.size()) != kUsCrc32
+        if (rom_file::crc32(rom) != rom_file::kUsCrc32
             && ask(SDL_MESSAGEBOX_WARNING,
                    "That ROM isn't the US Genesis release the port is made for (its CRC32 differs). "
                    "It may not work properly.",
                    {"Choose another", "Use it anyway"}) != 1) {
-            message = "Choose your dump of the US Genesis cartridge (a 512 KB .bin file).";
+            message = "Choose your dump of the US Genesis cartridge (a .bin, .gen, .md or .smd file).";
             continue;
         }
 

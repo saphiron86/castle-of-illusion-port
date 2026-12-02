@@ -26,7 +26,7 @@ An unofficial PC (Windows, Linux and Steam Deck) and Android port of the US Sega
 
 ## How to play
 
-You need your own dump of the US release: a 524,288-byte (512 KB) `.bin` file, SHA-1 `4ac3687634a5acc55ac7f156c6de9749158713e4`. Download the latest release from the [Releases](https://github.com/saphiron86/castle-of-illusion-port/releases) page.
+You need your own dump of the US release: a 524,288-byte (512 KB) `.bin`, `.gen` or `.md` file (or an `.smd` copier dump of it), SHA-1 `4ac3687634a5acc55ac7f156c6de9749158713e4`. Download the latest release from the [Releases](https://github.com/saphiron86/castle-of-illusion-port/releases) page.
 
 ### Windows
 

@@ -9,7 +9,7 @@ Every platform needs your own dump of the US release of the game. It is not incl
 
 | Hash  | Value                                      |
 |-------|--------------------------------------------|
-| Size  | 524,288 bytes (512 KB), any name ending in `.bin` |
+| Size  | 524,288 bytes (512 KB), any name ending in `.bin`, `.gen` or `.md` (an `.smd` copier dump of it works too) |
 | SHA-1 | `4ac3687634a5acc55ac7f156c6de9749158713e4` |
 | MD5   | `24863151abd5baf28c9386d49ffe3c09`         |
 | CRC32 | `BA4E9FD0`                                 |

@@ -54,6 +54,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <signal.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -62,6 +68,7 @@
 #include "artpack.h"
 #include "storm.h"
 #include "vdp.h"
+
 
 namespace {
 
@@ -85,6 +92,8 @@ constexpr GLenum GL_UNPACK_ROW_LENGTH = 0x0CF2, GL_UNPACK_ALIGNMENT = 0x0CF5, GL
 constexpr GLenum GL_FRAMEBUFFER = 0x8D40, GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
 constexpr GLenum GL_TIME_ELAPSED = 0x88BF, GL_QUERY_RESULT = 0x8866;
 constexpr GLenum GL_NONE = 0;
+constexpr unsigned GL_COLOR_BUFFER_BIT = 0x4000;
+constexpr GLenum GL_MAX_DRAW_BUFFERS = 0x8824, GL_MAX_COLOR_ATTACHMENTS = 0x8CDF;
 constexpr GLenum GL_ZERO = 0, GL_ONE = 1, GL_SRC_ALPHA = 0x0302, GL_ONE_MINUS_SRC_ALPHA = 0x0303;
 constexpr GLenum GL_ONE_MINUS_DST_ALPHA = 0x0305;
 
@@ -127,6 +136,12 @@ constexpr GLenum GL_ONE_MINUS_DST_ALPHA = 0x0305;
     X(void, glUseProgram, (GLuint)) \
     X(GLint, glGetUniformLocation, (GLuint, const GLchar*)) \
     X(void, glUniform1i, (GLint, GLint)) \
+    X(void, glUniform1iv, (GLint, GLsizei, const GLint*)) \
+    X(void, glUniform1uiv, (GLint, GLsizei, const GLuint*)) \
+    X(void, glUniform2iv, (GLint, GLsizei, const GLint*)) \
+    X(void, glUniform4iv, (GLint, GLsizei, const GLint*)) \
+    X(void, glUniform2fv, (GLint, GLsizei, const float*)) \
+    X(void, glUniform4fv, (GLint, GLsizei, const float*)) \
     X(void, glGenVertexArrays, (GLsizei, GLuint*)) \
     X(void, glDeleteVertexArrays, (GLsizei, const GLuint*)) \
     X(void, glBindVertexArray, (GLuint)) \
@@ -141,6 +156,9 @@ constexpr GLenum GL_ONE_MINUS_DST_ALPHA = 0x0305;
     X(void, glReadBuffer, (GLenum)) \
     X(const unsigned char*, glGetString, (GLenum)) \
     X(void, glGetIntegerv, (GLenum, GLint*)) \
+    X(void, glClearColor, (float, float, float, float)) \
+    X(void, glClear, (unsigned)) \
+    X(void, glScissor, (GLint, GLint, GLsizei, GLsizei)) \
     X(void, glFinish, ())
 
 // Program binaries (gpu_shader's saved program): OpenGL ES 3.0 and OpenGL 4.1, or
@@ -206,7 +224,7 @@ uniform int scale;            // output texels per game pixel
 uniform int view_left;        // the view's first game pixel, left of the original picture's
 uniform int strip_on;         // 1: `strips` holds this frame's remapped pixels
 uniform int strip_left;       // the view pixel of strips' first column, left of the original
-uniform int layered;          // 0: the picture; 1: layers 0-3; 2: layers 4-6; 3: the water layers
+uniform int layered;          // 0: the picture; 1: layers 0-3 (LAYERS7: 0-6); 2: layers 4-6; 3: the water layers
 uniform int black_border;     // layers: layer 0 is black outside the view
 // Smooth Water and its kin (Vdp::render_pixels; lines without per-column scroll only):
 uniform highp usampler2D water_mask;  // per tile (2048 x 1): Vdp::water_tiles
@@ -243,6 +261,9 @@ uniform highp usampler2D hd_table;
 // Layer 1: each texel's blend (red: the second dumped colour * 16 + the share of it, 0-15).
 uniform highp sampler2DArray hd_atlas;
 uniform int hd_on, hd_scale, vscale, hd_ref_row, hd_debug;
+#ifdef NO_ART_PACK
+#define hd_on 0                                 // (a program without art packs: their code drops out)
+#endif
 // Smooth Animation: row 0 from column k * 16 holds rotated object k's cosine, sine and turning
 // point (float bits), then its picture's first column, width and height; the pictures' pixels
 // from row 1 (gpu_vdp.h); words 7-11: its clip mask's column + 1 (0: none), width, height, and
@@ -272,11 +293,35 @@ uniform int hd_on, hd_scale, vscale, hd_ref_row, hd_debug;
 // anchor row, then from word 8 each row's middle and angle (float bits).
 )" R"(
 uniform highp usampler2D rot_tex;
+// The spinners' and wheels' counts, first tiles, planes and colour sets (as in rot_tex), so the
+// many pixels without one are passed over without reading it.
+uniform int spin_n, cycle_n;
+uniform int spin_first[2], spin_plane[2];
+uniform uint cycle_set[4];
+// The same for the others: shutters' and buds' flag and first tile; chains', drums' and gliders'
+// counts and places (chain: top x | y << 16, length, anchor row; drum: place, w | h << 16,
+// first | tiles << 16; glider: place); and each turned picture's head (rot_tex row 0 from
+// k * 16): cosine, sine and turning point, its picture's column, width, height and clip column
+// + 1, the clip's size and place.
+uniform int shut_on, shut_first, bud_on, bud_first, chain_n, drum_n, glide_n;
+uniform uint chain_pos[8], drum_pos[3], drum_size[3], drum_tiles[3], glide_pos[12];
+uniform int chain_len[8], chain_anchor[8];
+uniform vec4 turn_rot[8];
+uniform ivec4 turn_pic[8];
+uniform ivec2 turn_clip_size[8];
+uniform vec2 turn_clip_at[8];
+int last_entry;                                     // plane_pixel's last name table entry
 const int kWaterLeft = 32;
 layout(location = 0) out vec4 frag;
 layout(location = 1) out vec4 frag1;
 layout(location = 2) out vec4 frag2;
 layout(location = 3) out vec4 frag3;
+#ifdef LAYERS7
+// Where the GPU has 7 draw buffers or more, layered 1 writes all seven layers in one pass.
+layout(location = 4) out vec4 frag4;
+layout(location = 5) out vec4 frag5;
+layout(location = 6) out vec4 frag6;
+#endif
 
 vec4 unpack(uint c)            // 0xAARRGGBB
 {
@@ -289,6 +334,9 @@ void put_layers(uint l[7], uint w0, uint w1)
 {
     if (layered == 1) {
         frag = unpack(l[0]); frag1 = unpack(l[1]); frag2 = unpack(l[2]); frag3 = unpack(l[3]);
+#ifdef LAYERS7
+        frag4 = unpack(l[4]); frag5 = unpack(l[5]); frag6 = unpack(l[6]);
+#endif
     } else if (layered == 2) {
         frag = unpack(l[4]); frag1 = unpack(l[5]); frag2 = unpack(l[6]); frag3 = vec4(0.0);
     } else {
@@ -665,7 +713,8 @@ int plane_pixel(int base, int x, int y, int width_cells, int height_cells, out b
     x &= width_cells * 8 - 1;
     y &= height_cells * 8 - 1;
     int at = (base + ((y >> 3) * width_cells + (x >> 3)) * 2) & 0xFFFF;
-    return entry_pixel(vb(at) << 8 | vb(at | 1), x, y, priority);
+    last_entry = vb(at) << 8 | vb(at | 1);
+    return entry_pixel(last_entry, x, y, priority);
 }
 
 int plane_size(int s) { return s == 1 ? 64 : s == 3 ? 128 : 32; }
@@ -678,15 +727,19 @@ uint rot_word(int column) { return texelFetch(rot_tex, ivec2(column, 0), 0).r; }
 // its plane x and y, and the texel within it across and down (0-3, for an art pack's picture).
 int spin_pixel(int plane, int base, int x, int y, int w, int h, int sx, int p, out bool spun, out ivec4 from)
 {
+#ifdef NO_SPINNERS
     spun = false;
     from = ivec4(0);
-    int n = int(rot_word(128));
-    if (n == 0)
+    return p;
+#endif
+    spun = false;
+    from = ivec4(0);
+    if (spin_n == 0)
         return p;
-    int e = plane_entry(base, x, y, w, h), t = e & 0x7FF;
-    for (int k = 0; k < n; k++) {
-        int at = 129 + k * 304, first = int(rot_word(at));
-        if (t < first || t >= first + 16 || int(rot_word(at + 14)) != plane)
+    int e = last_entry, t = e & 0x7FF;              // (called right after plane_pixel at the same place)
+    for (int k = 0; k < spin_n; k++) {
+        int at = 129 + k * 304, first = spin_first[k];
+        if (t < first || t >= first + 16 || spin_plane[k] != plane)
             continue;
         int i = t - first;
         int cell = int((rot_word(at + 1 + (i >> 3)) >> uint((i & 7) * 4)) & 15u);
@@ -758,12 +811,16 @@ int spin_pixel(int plane, int base, int x, int y, int w, int h, int sx, int p, o
 // none, the game's colour).
 int drum_pixel(int base, int x, int y, int w, int h, int sx, int p, out bool turned, out ivec4 from)
 {
+#ifdef NO_DRUMS
     turned = false;
     from = ivec4(0);
-    int n = int(rot_word(1003));
-    for (int k = 0; k < n; k++) {
+    return p;
+#endif
+    turned = false;
+    from = ivec4(0);
+    for (int k = 0; k < drum_n; k++) {
         int at = 1004 + k * 6;
-        uint pos = rot_word(at), size = rot_word(at + 1), tiles = rot_word(at + 3);
+        uint pos = drum_pos[k], size = drum_size[k], tiles = drum_tiles[k];
         int dw = int(size & 0xFFFFu), dh = int(size >> 16);
         int lx = (x - int(pos & 0xFFFFu)) & (w * 8 - 1), ly = (y - int(pos >> 16)) & (h * 8 - 1);
         if (lx >= dw || ly >= dh)
@@ -806,10 +863,14 @@ int shutter_picture(int k, int x, int y)
 }
 int shutter_pixel(int base, int x, int y, int w, int h, int sx, int p, out bool swung)
 {
+#ifdef NO_SHUTTERS
     swung = false;
-    if (shutter_word(0) == 0u)
+    return p;
+#endif
+    swung = false;
+    if (shut_on == 0)
         return p;
-    int e = plane_entry(base, x, y, w, h), t = e & 0x7FF, first = int(shutter_word(1));
+    int e = last_entry, t = e & 0x7FF, first = shut_first;   // (right after plane_pixel at the same place)
     if (t < first || t >= first + 16)
         return p;
     int i = t - first;
@@ -885,13 +946,17 @@ uint chain_word(int k, int i) { return texelFetch(rot_tex, ivec2(864 + i % 160, 
 bool chain_tile(int t) { return t >= 0x168 && t <= 0x171; }
 int chain_pixel(int base, int x, int y, int w, int h, int sx, int p, out bool moved, out ivec4 from)
 {
+#ifdef NO_CHAINS
     moved = false;
     from = ivec4(0);
-    int n = int(texelFetch(rot_tex, ivec2(910, 33), 0).r);
+    return p;
+#endif
+    moved = false;
+    from = ivec4(0);
     int pw = w * 8, ph = h * 8;
-    for (int k = 0; k < n; k++) {
-        uint pos = chain_word(k, 0);
-        int len = int(chain_word(k, 1)), anchor = int(chain_word(k, 2));
+    for (int k = 0; k < chain_n; k++) {
+        uint pos = chain_pos[k];
+        int len = chain_len[k], anchor = chain_anchor[k];
         int ix = x - int(pos & 0xFFFFu), iy = y - int(pos >> 16);   // (nearest way round the plane)
         ix -= pw * int(floor(float(ix + pw / 2) / float(pw)));
         iy -= ph * int(floor(float(iy + ph / 2) / float(ph)));
@@ -930,10 +995,14 @@ int chain_pixel(int base, int x, int y, int w, int h, int sx, int p, out bool mo
 // `bloomed` when it did.
 int bud_pixel(int base, int x, int y, int w, int h, int sx, int p, out bool bloomed)
 {
+#ifdef NO_BUDS
     bloomed = false;
-    if (texelFetch(rot_tex, ivec2(900, 33), 0).r == 0u)
+    return p;
+#endif
+    bloomed = false;
+    if (bud_on == 0)
         return p;
-    int e = plane_entry(base, x, y, w, h), t = e & 0x7FF, first = int(texelFetch(rot_tex, ivec2(901, 33), 0).r);
+    int e = last_entry, t = e & 0x7FF, first = bud_first;   // (right after plane_pixel at the same place)
     if (t < first || t >= first + 4)
         return p;
     int i = t - first;
@@ -953,12 +1022,16 @@ int bud_pixel(int base, int x, int y, int w, int h, int sx, int p, out bool bloo
 // `turned` when it did, and `from` to where (plane x, y, texel across and down, for a pack).
 int cycle_pixel(int base, int x, int y, int w, int h, int sx, int p, out bool turned, out ivec4 from)
 {
+#ifdef NO_CYCLERS
     turned = false;
     from = ivec4(0);
-    int n = int(rot_word(940));                     // (at most 4)
-    for (int k = 0; k < n; k++) {
+    return p;
+#endif
+    turned = false;
+    from = ivec4(0);
+    for (int k = 0; k < cycle_n; k++) {             // (at most 4)
         int at = 941 + k * 14;
-        uint set = rot_word(at + 5);
+        uint set = cycle_set[k];
         if (p == 0 || (p >> 4) != int(set >> 16) || ((set >> uint(p & 15)) & 1u) == 0u)
             continue;
         int pw = w * 8, ph = h * 8;
@@ -998,13 +1071,18 @@ int cycle_pixel(int base, int x, int y, int w, int h, int sx, int p, out bool tu
 // place within the entry's picture: plane x and y, and the texel across and down (0-3).
 int glide_pixel(int x, int y, int w, int h, int sx, int p, inout bool pri, out bool glided, out int e, out ivec4 from)
 {
+#ifdef NO_GLIDERS
     glided = false;
     e = -1;
     from = ivec4(0);
-    int n = int(rot_word(840));
-    for (int k = 0; k < n; k++) {
+    return p;
+#endif
+    glided = false;
+    e = -1;
+    from = ivec4(0);
+    for (int k = 0; k < glide_n; k++) {
         int at = 841 + k * 8;
-        uint pos = rot_word(at);
+        uint pos = glide_pos[k];
         int gx = int(pos & 0xFFFFu), gy = int(pos >> 16);
         int lx = (x - gx) & (w * 8 - 1), ly = (y - gy) & (h * 8 - 1);
         if (lx >= 16 || ly >= 24)
@@ -1190,13 +1268,16 @@ void main()
     if ((sw_b & 0x40000000u) != 0u) {               // remapped by a strip rule
         b = int((sw_b >> 16) & 127u);
         pri_b = (sw_b & 0x800000u) != 0u;
+#ifndef LEAN
         uint here_b = strip_a_word(xb, 4);          // (art packs: its tile and plane coordinates)
         if (hd_on != 0 && (here_b & 0x80000000u) != 0u) {
             uint at = strip_a_word(xb, 5);
             b_hd = hd_plane_entry(int(here_b & 0xFFFFu), base_b, int(at & 0xFFFFu), int(at >> 16), plane_w, plane_h, sx_b, 3, b, hd_b);
         }
+#endif
     } else {
         b = plane_pixel(base_b, xb - hs_b, line + vs_b, plane_w, plane_h, pri_b);
+#ifndef LEAN
         b_hd = hd_plane(base_b, xb - hs_b, line + vs_b, plane_w, plane_h, sx_b, 3, b, hd_b);
         bool spun;                                  // Smooth Animation's spinners (stage 26's gears)
         ivec4 from;
@@ -1208,6 +1289,7 @@ void main()
             b_hd = from.z >= 0 && hd_plane(base_b, from.x, from.y, plane_w, plane_h, from.z, 3, b, hd_b);
             sub_y = row;
         }
+#endif
     }
     uint sw = strip_at(xa);
     int a, a_game = 0;                              // (a_game: the game's own pixel, before a pack's)
@@ -1216,7 +1298,9 @@ void main()
     bool in_window = in_native && (window_line || (window_right ? x >= window_hp : x < window_hp));
     if (in_window) {
         a = plane_pixel(base_window, x, line, window_w, 32, pri_a);
+#ifndef LEAN
         a_hd = hd_plane(base_window, x, line, window_w, 32, sx_w, 6, a, hd_a);
+#endif
     } else if (window_line)                           // past the picture's edges: the HUD extended
         a = plane_pixel(base_window, window_period != 0 ? floor_mod(x, window_period)
                                                         : (x < 0 ? 0 : native_width - 8) + (x & 7),
@@ -1226,11 +1310,13 @@ void main()
         a_game = a;
         pri_a = (sw & 0x80u) != 0u;
         // Art packs: the remapped pixel's own tile and plane coordinates (strip_a's words).
+#ifndef LEAN
         uint here = strip_a_word(xa, 1);
         if (hd_on != 0 && (here & 0x80000000u) != 0u) {
             uint at = strip_a_word(xa, 3);
             a_hd = hd_plane_entry(int(here & 0xFFFFu), base_a, int(at & 0xFFFFu), int(at >> 16), plane_w, plane_h, sx_a, 1, a, hd_a);
         }
+#endif
         if ((sw & 0x100u) != 0u && a != 0) {        // in front of everything
             if (layered != 0) {
                 front = true;
@@ -1247,8 +1333,9 @@ void main()
         // across and down; across -1: none, the game's colour; plane x and y may be below 0,
         // scrolled) and `at_e` its entry (-1: the plane's).
         // (One art pack lookup for all of them: each one inlined made the shader too long.)
+#ifndef LEAN
         ivec4 at = ivec4(xa - hs_a, line + vs_a, sx_a, sub_y), from;
-        int at_e = -1;
+        int at_e = -1, entry_a = last_entry;        // (the effects read plane_pixel's entry)
         bool hit;
         int fa = spin_pixel(0, base_a, xa - hs_a, line + vs_a, plane_w, plane_h, sx_a, a_game, hit, from);
         if (hit)                                    // spinners
@@ -1259,6 +1346,7 @@ void main()
         fa = chain_pixel(base_a, xa - hs_a, line + vs_a, plane_w, plane_h, sx_a, a_game, hit, from);
         if (hit)                                    // chains
             a = a_game = fa, at = from;
+        last_entry = entry_a;                       // (chain_pixel reads other places)
         fa = bud_pixel(base_a, xa - hs_a, line + vs_a, plane_w, plane_h, sx_a, a_game, hit);
         if (hit)                                    // flower buds
             a = a_game = fa, at = ivec4(-1);
@@ -1281,6 +1369,7 @@ void main()
                                   base_a, at.x, at.y, plane_w, plane_h, at.z, 1, a, hd_a);
             sub_y = row;
         }
+#endif
     }
 
 )" R"(
@@ -1290,29 +1379,35 @@ void main()
     for (int i = 0; i < count; i++) {
         uint e = L(57 + 2 * i);
         int cells_w, cells_h, cx, attr, row, sxs, sys;
+#ifndef LEAN
+#ifdef NO_TURNED
+        if (false) {                            // (a program without turned pictures)
+#else
         if ((e & 0x80000000u) != 0u) {          // Smooth Animation: a turned picture
+#endif
             int k = int(e & 7u);
             float cy = float(int((e >> 8) & 0xFFFFu) - 32768) / 16.0;
             float cxt = float(int(L(58 + 2 * i))) / 16.0;
             float px = (float(ox) + 0.5 - cxt) / float(scale);
             float py = float(line) + (float(sub_y) + 0.5) / float(vscale) - cy;
-            float co = uintBitsToFloat(texelFetch(rot_tex, ivec2(k * 16, 0), 0).r);
-            float si = uintBitsToFloat(texelFetch(rot_tex, ivec2(k * 16 + 1, 0), 0).r);
-            float u = co * px + si * py + uintBitsToFloat(texelFetch(rot_tex, ivec2(k * 16 + 2, 0), 0).r);
-            float v = co * py - si * px + uintBitsToFloat(texelFetch(rot_tex, ivec2(k * 16 + 3, 0), 0).r);
-            int pw = int(texelFetch(rot_tex, ivec2(k * 16 + 5, 0), 0).r), ph = int(texelFetch(rot_tex, ivec2(k * 16 + 6, 0), 0).r);
+            vec4 rot = turn_rot[k];                 // (cosine, sine, turning point)
+            ivec4 pic = turn_pic[k];                // (column, width, height, clip column + 1)
+            float co = rot.x, si = rot.y;
+            float u = co * px + si * py + rot.z;
+            float v = co * py - si * px + rot.w;
+            int pw = pic.y, ph = pic.z;
             if (u < 0.0 || v < 0.0 || u >= float(pw) || v >= float(ph))
                 continue;
-            int clip = int(texelFetch(rot_tex, ivec2(k * 16 + 7, 0), 0).r);
+            int clip = pic.w;
             if (clip != 0) {                        // only where the game's frames draw
-                float qx = px - uintBitsToFloat(texelFetch(rot_tex, ivec2(k * 16 + 10, 0), 0).r);
-                float qy = py - uintBitsToFloat(texelFetch(rot_tex, ivec2(k * 16 + 11, 0), 0).r);
-                int cw = int(texelFetch(rot_tex, ivec2(k * 16 + 8, 0), 0).r), ch = int(texelFetch(rot_tex, ivec2(k * 16 + 9, 0), 0).r);
+                float qx = px - turn_clip_at[k].x;
+                float qy = py - turn_clip_at[k].y;
+                int cw = turn_clip_size[k].x, ch = turn_clip_size[k].y;
                 if (qx < 0.0 || qy < 0.0 || qx >= float(cw) || qy >= float(ch)
                     || texelFetch(rot_tex, ivec2(clip - 1 + int(qx), 1 + int(qy)), 0).r == 0u)
                     continue;
             }
-            uint pword = texelFetch(rot_tex, ivec2(int(texelFetch(rot_tex, ivec2(k * 16 + 4, 0), 0).r) + int(u), 1 + int(v)), 0).r;
+            uint pword = texelFetch(rot_tex, ivec2(pic.x + int(u), 1 + int(v)), 0).r;
             if (pword == 0u)
                 continue;
             attr = int(pword & 0xFFFFu);
@@ -1325,6 +1420,7 @@ void main()
             sxs = min(int(fract(u) * float(hd_scale)), hd_scale - 1);
             sys = min(int(fract(v) * float(hd_scale)), hd_scale - 1);
         } else {
+#endif
             cells_w = int((e >> 24) & 3u) + 1;
             cells_h = int((e >> 26) & 3u) + 1;
             int first = int(L(58 + 2 * i));
@@ -1337,11 +1433,14 @@ void main()
             row = int((e >> 16) & 31u);
             sxs = (ox - first - cx * scale) * hd_scale / 4;
             sys = sub_y * hd_scale / 4;
+#ifndef LEAN
         }
+#endif
         int col = (attr & 0x0800) != 0 ? cells_w * 8 - 1 - cx : cx;
         int tile = (attr & 0x7FF) + (col >> 3) * cells_h + (row >> 3);
         int pair = vb(tile * 32 + (row & 7) * 4 + ((col & 7) >> 1));
         int pixel = (col & 1) != 0 ? pair & 15 : pair >> 4;
+#ifndef LEAN
         if (hd_on != 0) {                       // an art pack's picture of the tile
             int tx = (col & 7) * hd_scale + ((attr & 0x0800) != 0 ? hd_scale - 1 - sxs : sxs);
             int ty = (row & 7) * hd_scale + ((attr & 0x1000) != 0 ? hd_scale - 1 - sys : sys);
@@ -1360,6 +1459,7 @@ void main()
                 hd_s = c;
             }
         }
+#endif
         if (pixel == 0)
             continue;
         s = ((attr >> 9) & 0x30) | pixel;
@@ -1436,11 +1536,13 @@ void main()
         } else if (r != a_game) {
             a = r;
             a_hd = false;
+#ifndef LEAN
             uint c;
             if (r != 0 && hd_plane(base_a, ex + src_dx, ey, plane_w, plane_h, sx_a, 1, a, c)) {
                 a_hd = true;
                 hd_a = c;
             }
+#endif
         }
     }
     if (kind != 0)
@@ -1523,8 +1625,36 @@ void main()
 }
 )";
 
-// A shader's whole source: its version line (and on Android its precisions), then `body`.
-std::string shader_source(const char* body)
+// Whether the GPU draws to 7 targets at once (GLES 3.0 guarantees 4; most allow 8): then
+// render_layers draws the seven layers in one pass (LAYERS7), not two. Set by gpu_shader::start.
+bool g_layers7 = false;
+
+// The main shader's programs, by what each draws (gpu_shader::Feature): [0] the full one,
+// [1] the lean one (LEAN: neither Smooth Animation nor art packs), then smaller ones without art
+// packs: turned pictures alone (the apples, maces and bosses), then each plane effect and the
+// effects stages show together (6-8: pinwheels, window shutters, flower buds and flowers that
+// bob; 26-27: gears, wheels and horizontal gears), each without and with turned pictures (the
+// Razer Phone 2 draws stage 26's gears and wheels in 19 ms a picture, with turned pictures'
+// code too in 38). All are built together, at the first start. The smaller ones are Android's
+// only: a PC draws well enough without them, and building them all took an NVIDIA driver 41 s
+// in place of 22, slowing the game meanwhile.
+using namespace gpu_shader;
+constexpr unsigned kToys = kSpinners | kShutters | kBuds | kGliders, kClockwork = kSpinners | kDrums | kCyclers;
+constexpr unsigned kVariants[] = {
+    kAllFeatures, 0,
+#ifdef __ANDROID__
+    kTurned,
+    kSpinners, kTurned | kSpinners, kShutters, kTurned | kShutters, kChains, kTurned | kChains,
+    kBuds, kTurned | kBuds, kDrums, kTurned | kDrums, kCyclers, kTurned | kCyclers, kGliders, kTurned | kGliders,
+    kSpinners | kCyclers, kTurned | kSpinners | kCyclers, kSpinners | kGliders, kTurned | kSpinners | kGliders,
+    kToys, kTurned | kToys, kClockwork, kTurned | kClockwork,
+#endif
+};
+constexpr int kVariantCount = (int)(sizeof(kVariants) / sizeof(kVariants[0]));
+
+// A shader's whole source: its version line (and on Android its precisions), then `body`; for
+// the main shader's program `variant`, the defines that leave out what it doesn't draw.
+std::string shader_source(const char* body, int variant = 0)
 {
 #ifdef __ANDROID__
     std::string code = "#version 300 es\nprecision highp float;\nprecision highp int;\n"
@@ -1532,12 +1662,24 @@ std::string shader_source(const char* body)
 #else
     std::string code = "#version 330 core\n";
 #endif
-    return code + body;
+    const unsigned f = kVariants[variant];
+    if (f == 0)
+        code += "#define LEAN\n";
+    else {
+        static const struct { unsigned feature; const char* name; } kLeftOut[] = {
+            {kArtPack, "NO_ART_PACK"}, {kTurned, "NO_TURNED"}, {kSpinners, "NO_SPINNERS"},
+            {kShutters, "NO_SHUTTERS"}, {kChains, "NO_CHAINS"}, {kBuds, "NO_BUDS"}, {kDrums, "NO_DRUMS"},
+            {kCyclers, "NO_CYCLERS"}, {kGliders, "NO_GLIDERS"}};
+        for (const auto& l : kLeftOut)
+            if ((f & l.feature) == 0)
+                code += std::string("#define ") + l.name + "\n";
+    }
+    return code + (g_layers7 ? "#define LAYERS7\n" : "") + body;
 }
 
-GLuint compile(GLenum type, const char* body)
+GLuint compile(GLenum type, const char* body, int variant = 0)
 {
-    const std::string code = shader_source(body);
+    const std::string code = shader_source(body, variant);
     const char* source = code.c_str();
     GLuint shader = glCreateShader(type);
     glShaderSource(shader, 1, &source, nullptr);
@@ -1596,13 +1738,13 @@ std::string pref_file(const char* name)
 }
 
 // What a saved program must match: this version, the shaders' source and the driver.
-std::string program_key()
+std::string program_key(int variant)
 {
     auto text = [](GLenum name) {
         const unsigned char* s = glGetString(name);
         return s ? std::string(reinterpret_cast<const char*>(s)) : std::string();
     };
-    const std::string source = shader_source(kVertex) + '\0' + shader_source(kFragment);
+    const std::string source = shader_source(kVertex) + '\0' + shader_source(kFragment, variant);
     uint64_t hash = 1469598103934665603ull;         // FNV-1a
     for (unsigned char c : source)
         hash = (hash ^ c) * 1099511628211ull;
@@ -1622,9 +1764,16 @@ bool binaries_supported()
 }
 
 // The saved program, if it matches `key` and the driver takes it; 0 otherwise.
-GLuint load_saved(const std::string& key)
+std::string program_file(int variant)
 {
-    SDL_IOStream* file = SDL_IOFromFile(pref_file("gpu_renderer_program.bin").c_str(), "rb");
+    return variant == 0   ? "gpu_renderer_program.bin"
+         : variant == 1 ? "gpu_renderer_program_lean.bin"
+                        : "gpu_renderer_program_" + std::to_string(variant) + ".bin";
+}
+
+GLuint load_saved(const std::string& key, int variant)
+{
+    SDL_IOStream* file = SDL_IOFromFile(pref_file(program_file(variant).c_str()).c_str(), "rb");
     if (!file)
         return 0;
     std::vector<uint8_t> data;
@@ -1654,11 +1803,11 @@ GLuint load_saved(const std::string& key)
     return program;
 }
 
-void save_program(const std::string& key, GLenum format, const std::vector<uint8_t>& binary)
+void save_program(const std::string& key, GLenum format, const std::vector<uint8_t>& binary, int variant)
 {
     if (binary.empty())
         return;
-    SDL_IOStream* file = SDL_IOFromFile(pref_file("gpu_renderer_program.bin").c_str(), "wb");
+    SDL_IOStream* file = SDL_IOFromFile(pref_file(program_file(variant).c_str()).c_str(), "wb");
     if (!file)
         return;
     const uint32_t f = format, length = (uint32_t)binary.size();
@@ -1690,12 +1839,12 @@ void save_build_time(double seconds)
     }
 }
 
-// Compiles and links the program with the current context; with `binary`, also takes the
-// linked program's binary for save_program.
+// Compiles and links the programs with the current context; with `binary`, also takes the
+// linked programs' binaries for save_program. One for each of kVariants.
 struct Build {
-    GLuint program = 0;
-    GLenum format = 0;
-    std::vector<uint8_t> binary;
+    GLuint program[kVariantCount] = {};
+    GLenum format[kVariantCount] = {};
+    std::vector<uint8_t> binary[kVariantCount];
     double seconds = 0;
 };
 
@@ -1706,8 +1855,8 @@ struct Build {
 void warm_up(GLuint program)
 {
     constexpr int kSize = 8;
-    GLuint tex[4] = {}, fbo = 0, vao = 0;
-    glGenTextures(4, tex);
+    GLuint tex[7] = {}, fbo = 0, vao = 0;
+    glGenTextures(7, tex);
     for (GLuint t : tex) {
         glBindTexture(GL_TEXTURE_2D, t);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -1732,19 +1881,23 @@ void warm_up(GLuint program)
     glUniform1i(glGetUniformLocation(program, "scale"), 1);
     glUniform1i(glGetUniformLocation(program, "vscale"), 1);
     glUniform1i(glGetUniformLocation(program, "hd_scale"), 1);
-    static const struct { int pass, targets, buffers; } kSetups[5] = {
+    static const struct { int pass, targets, buffers; } kSetups[6] = {
         {0, 1, 0},                                  // render: the picture (the framebuffer's own draw buffer)
         {4, 2, 2},                                  // water_prepass
         {1, 4, 4},                                  // render_layers' first pass
         {2, 3, 4},                                  // its second (three layers, the fourth target none)
         {3, 2, 2},                                  // the water layers
+        {1, 7, 7},                                  // render_layers' one pass (LAYERS7)
     };
     for (const auto& setup : kSetups) {
-        for (int i = 0; i < 4; i++)
+        if ((setup.targets == 7) != g_layers7 && (setup.pass == 1 || setup.pass == 2))
+            continue;                               // (the layer passes this GPU draws)
+        const int attached = g_layers7 ? 7 : 4;
+        for (int i = 0; i < attached; i++)
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D,
                                    i < setup.targets ? tex[i] : 0, 0);
-        GLenum buffers[4];
-        for (int i = 0; i < 4; i++)
+        GLenum buffers[7];
+        for (int i = 0; i < 7; i++)
             buffers[i] = i < setup.targets ? GL_COLOR_ATTACHMENT0 + i : GL_NONE;
         if (setup.buffers)
             glDrawBuffers(setup.buffers, buffers);
@@ -1759,21 +1912,25 @@ void warm_up(GLuint program)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &fbo);
     glDeleteVertexArrays(1, &vao);
-    glDeleteTextures(4, tex);
+    glDeleteTextures(7, tex);
 }
 
 // With `warm`, also draws in each set-up once (warm_up: on the building thread).
 void build_program(Build& b, bool binary, bool warm)
 {
     const Uint64 started = SDL_GetPerformanceCounter();
-    GLuint vs = compile(GL_VERTEX_SHADER, kVertex), fs = compile(GL_FRAGMENT_SHADER, kFragment);
-    if (vs && fs) {
+    GLuint vs = compile(GL_VERTEX_SHADER, kVertex);
+    for (int v = 0; v < kVariantCount && vs; v++) {
+        GLuint fs = compile(GL_FRAGMENT_SHADER, kFragment, v);
+        if (!fs)
+            break;
         GLuint program = glCreateProgram();
         if (binary)
             glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, 1);
         glAttachShader(program, vs);
         glAttachShader(program, fs);
         glLinkProgram(program);
+        glDeleteShader(fs);
         GLint ok = 0;
         glGetProgramiv(program, GL_LINK_STATUS, &ok);
         if (!ok) {
@@ -1781,25 +1938,30 @@ void build_program(Build& b, bool binary, bool warm)
             glGetProgramInfoLog(program, sizeof(log), nullptr, log);
             std::fprintf(stderr, "gpu-vdp: shader link error:\n%s\n", log);
             glDeleteProgram(program);
-        } else {
-            b.program = program;
-            GLint length = 0;
-            if (binary)
-                glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &length);
-            if (length > 0) {
-                b.binary.resize((size_t)length);
-                GLsizei got = 0;
-                glGetProgramBinary(program, length, &got, &b.format, b.binary.data());
-                b.binary.resize(got > 0 ? (size_t)got : 0);
-            }
+            break;
+        }
+        b.program[v] = program;
+        GLint length = 0;
+        if (binary)
+            glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &length);
+        if (length > 0) {
+            b.binary[v].resize((size_t)length);
+            GLsizei got = 0;
+            glGetProgramBinary(program, length, &got, &b.format[v], b.binary[v].data());
+            b.binary[v].resize(got > 0 ? (size_t)got : 0);
+        }
+        if (warm)
+            warm_up(program);
+    }
+    if (!std::all_of(b.program, b.program + kVariantCount, [](GLuint p) { return p != 0; })) {   // (all or none)
+        for (GLuint& p : b.program) {
+            if (p)
+                glDeleteProgram(p);
+            p = 0;
         }
     }
-    if (warm && b.program)
-        warm_up(b.program);
     if (vs)
         glDeleteShader(vs);
-    if (fs)
-        glDeleteShader(fs);
     glFinish();                                     // (done before another context uses it)
     b.seconds = (double)(SDL_GetPerformanceCounter() - started) / (double)SDL_GetPerformanceFrequency();
 }
@@ -1904,28 +2066,118 @@ struct Job {
     std::thread thread;
 };
 
+#if defined(__linux__) && !defined(__ANDROID__)
+// NVIDIA's driver on Linux holds a lock for the last 5 s of the full program's link, and any
+// OpenGL call of the process's waits for it, whatever its context (the picture froze that long).
+// So there another process builds: this program again, with --build-gpu-programs, which saves
+// the programs (gpu_shader::build_and_save) for this one to load.
+SDL_Process* g_helper = nullptr;
+
+bool start_helper()
+{
+    const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+    if (!vendor || !std::strstr(vendor, "NVIDIA"))
+        return false;
+    char path[4096];
+    const ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n <= 0)
+        return false;
+    path[n] = 0;
+    const char* args[] = {path, "--build-gpu-programs", nullptr};
+    g_helper = SDL_CreateProcess(args, false);
+    return g_helper != nullptr;
+}
+#endif
+
 gpu_shader::State g_state = gpu_shader::State::None;
-GLuint g_program = 0;
-std::string g_key;
+int g_animation_scale = 4;                          // gpu_shader::animation_scale
+
+// Smooth Animation's scale for this GPU (`renderer`: its GL_RENDERER). On Android, 4 for an
+// Adreno 660 or later (a OnePlus 9's; 7xx and 8xx are newer) and Mali's G710 and later and
+// Immortalis; 2 for the rest (older Adreno, older Mali, PowerVR, the Shield's Tegra X1).
+// COI_ANIMATION_SCALE (2 or 4) chooses it, for testing.
+int choose_animation_scale(const char* renderer)
+{
+    if (const char* forced = SDL_getenv("COI_ANIMATION_SCALE"))
+        return std::atoi(forced) == 2 ? 2 : 4;
+#ifdef __ANDROID__
+    const std::string r = renderer ? renderer : "";
+    if (const size_t at = r.find("Adreno"); at != std::string::npos) {
+        const size_t digits = r.find_first_of("0123456789", at);
+        return digits != std::string::npos && std::atoi(r.c_str() + digits) >= 660 ? 4 : 2;
+    }
+    if (r.find("Immortalis") != std::string::npos)
+        return 4;
+    if (const size_t at = r.find("Mali-G"); at != std::string::npos) {
+        const int model = std::atoi(r.c_str() + at + 6);   // (G710, G715, G720, G925 ...: 4; G610 and older: 2)
+        return model >= 710 ? 4 : 2;
+    }
+    return 2;
+#else
+    (void)renderer;
+    return 4;
+#endif
+}
+GLuint g_program[kVariantCount] = {};               // as kVariants: the full program, the lean one, ...
+std::string g_key[kVariantCount];
 bool g_binaries = false;
 Job* g_job = nullptr;
 Uint64 g_started = 0;
 double g_expected = kFirstGuess;
 
+// The saved programs in place, if all of them load.
+bool load_all_saved()
+{
+    GLuint saved[kVariantCount] = {};
+    int loaded = 0;
+    while (loaded < kVariantCount && (saved[loaded] = load_saved(g_key[loaded], loaded)) != 0)
+        loaded++;
+    if (loaded == kVariantCount) {
+        std::copy(saved, saved + kVariantCount, g_program);
+        return true;
+    }
+    for (int v = 0; v < loaded; v++)                // (all or none: they are built together)
+        glDeleteProgram(saved[v]);
+    return false;
+}
+
+// Starts a build on a thread of its own; false if there is no second context for it.
+bool start_job()
+{
+    Job* job = new Job;
+    if (!job->context.create()) {
+        delete job;
+        return false;
+    }
+    const bool binary = g_binaries;
+    job->thread = std::thread([job, binary] {
+        job->bound = job->context.bind();
+        if (job->bound) {
+            build_program(job->build, binary, true);
+            job->context.unbind();
+        }
+        job->done = true;
+    });
+    g_job = job;
+    return true;
+}
+
 // A build done (on this thread or another): the program in place, saved for the next start.
 gpu_shader::State finish(Build& b, bool background)
 {
-    if (!b.program) {
+    if (!b.program[0]) {
         g_state = gpu_shader::State::Failed;
         return g_state;
     }
-    g_program = b.program;
-    save_program(g_key, b.format, b.binary);
+    for (int v = 0; v < kVariantCount; v++) {
+        g_program[v] = b.program[v];
+        save_program(g_key[v], b.format[v], b.binary[v], v);
+    }
     if (b.seconds >= 0.5)                           // (a driver's own cache can make it instant)
         save_build_time(b.seconds);
-    SDL_Log("gpu-vdp: the renderer's program built in %.1f s %s%s", b.seconds,
+    SDL_Log("gpu-vdp: the renderer's programs built in %.1f s %s%s", b.seconds,
             background ? "on a thread" : "before the first frame",
-            b.binary.empty() ? " (the driver can't save it)" : ", saved for the next start");
+            b.binary[0].empty() ? " (the driver can't save it)" : ", saved for the next start");
     g_state = gpu_shader::State::Ready;
     return g_state;
 }
@@ -1940,41 +2192,73 @@ State start(bool background)
         return g_state;
     if (!load())
         return g_state = State::Failed;
-    g_key = program_key();
+    GLint draw_buffers = 0, attachments = 0;
+    glGetIntegerv(GL_MAX_DRAW_BUFFERS, &draw_buffers);
+    glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &attachments);
+    g_layers7 = draw_buffers >= GpuVdp::kLayerCount && attachments >= GpuVdp::kLayerCount;
+    g_animation_scale = choose_animation_scale(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    SDL_Log("gpu-vdp: Smooth Animation drawn at %dx", g_animation_scale);
+    for (int v = 0; v < kVariantCount; v++)
+        g_key[v] = program_key(v);
     g_binaries = binaries_supported();
     if (g_binaries) {
-        if (GLuint program = load_saved(g_key)) {
-            g_program = program;
-            SDL_Log("gpu-vdp: the renderer's saved program loaded");
+        if (load_all_saved()) {
+            SDL_Log("gpu-vdp: the renderer's saved programs loaded");
             return g_state = State::Ready;
         }
     }
     g_expected = saved_build_time();
     g_started = SDL_GetPerformanceCounter();
     if (background) {
-        Job* job = new Job;
-        if (job->context.create()) {
-            const bool binary = g_binaries;
-            job->thread = std::thread([job, binary] {
-                job->bound = job->context.bind();
-                if (job->bound) {
-                    build_program(job->build, binary, true);
-                    job->context.unbind();
-                }
-                job->done = true;
-            });
-            g_job = job;
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (g_binaries && start_helper())
             return g_state = State::Building;
-        }
-        delete job;                                 // (no second context: built here instead)
-    }
+#endif
+        if (start_job())
+            return g_state = State::Building;
+    }                                               // (no second context: built here instead)
     Build b;
     build_program(b, g_binaries, false);
     return finish(b, false);
 }
 
+bool build_and_save()
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+    prctl(PR_SET_PDEATHSIG, SIGKILL);               // (ends with the game)
+#endif
+    if (!SDL_Init(SDL_INIT_VIDEO))
+        return false;
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);   // the game's kind of context (main)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_Window* window = SDL_CreateWindow("", 16, 16, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+    SDL_GLContext context = window ? SDL_GL_CreateContext(window) : nullptr;
+    return context && SDL_GL_MakeCurrent(window, context) && start(false) == State::Ready;
+}
+
 State poll()
 {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (g_state == State::Building && g_helper) {
+        int code = 0;
+        if (!SDL_WaitProcess(g_helper, false, &code))
+            return g_state;
+        SDL_DestroyProcess(g_helper);
+        g_helper = nullptr;
+        if (code == 0 && load_all_saved()) {
+            SDL_Log("gpu-vdp: the renderer's programs built in %.1f s by another process, saved for the next start",
+                    (double)(SDL_GetPerformanceCounter() - g_started) / (double)SDL_GetPerformanceFrequency());
+            return g_state = State::Ready;
+        }
+        SDL_Log("gpu-vdp: the other process's build failed (%d): built here", code);
+        if (start_job())
+            return g_state;
+        Build b;
+        build_program(b, g_binaries, false);
+        return finish(b, false);
+    }
+#endif
     if (g_state != State::Building || !g_job->done)
         return g_state;
     Job* job = g_job;
@@ -1990,7 +2274,19 @@ State poll()
 }
 
 State state() { return g_state; }
-unsigned program() { return g_program; }
+unsigned program(bool lean) { return g_program[lean ? 1 : 0]; }
+
+int animation_scale() { return g_animation_scale; }
+
+unsigned program_for(unsigned features)
+{
+    auto bits = [](unsigned f) { int n = 0; for (; f; f &= f - 1) n++; return n; };
+    int best = 0;                                   // (the full program draws everything)
+    for (int v = 1; v < kVariantCount; v++)
+        if ((kVariants[v] & features) == features && bits(kVariants[v]) < bits(kVariants[best]))
+            best = v;
+    return g_program[best];
+}
 
 double elapsed()
 {
@@ -2024,7 +2320,8 @@ bool GpuVdp::init()
 {
     if (gpu_shader::start(false) != gpu_shader::State::Ready)
         return false;
-    program = gpu_shader::program();
+    program = gpu_shader::program(false);
+    lean_program = gpu_shader::program(true);
     glGenVertexArrays(1, &vao);
     glGenTextures(1, &vram_tex);
     glBindTexture(GL_TEXTURE_2D_ARRAY, vram_tex);
@@ -2094,7 +2391,7 @@ void GpuVdp::shutdown()
     }
     if (query)
         glDeleteQueries(1, &query);
-    program = 0;
+    program = lean_program = 0;
 }
 
 void GpuVdp::begin_frame(int frame_rows)
@@ -2104,6 +2401,10 @@ void GpuVdp::begin_frame(int frame_rows)
     strip_used = false;
     strip_a_used = false;
     layer_maybe = 0x03;                             // (planes A and B low: always counted)
+    for (LayerBox& b : layer_box)
+        b = LayerBox();
+    water_top = kRows, water_bottom = 0;
+    water_rows.base = -1;
     priority_a.base = priority_b.base = priority_window.base = -1;
 }
 
@@ -2310,6 +2611,16 @@ void GpuVdp::capture_line(const Vdp& vdp, int line, int row_at, int width, int v
     overlay_lines += rows > 0;
     if (layered && (reg[1] & 0x40))
         note_layers(vdp, row_at, width, window_line);
+    // The rows that may show Smooth Water or tile pictures (the shader's water_prepass: plane A
+    // only, not on window lines or with per-column scroll): a plane A row with such a tile.
+    if ((water_on || pictures_on) && (reg[1] & 0x40) && !(reg[11] & 0x04) && !window_line) {
+        static const int kSizes[4] = {32, 64, 32, 128};
+        const int plane_w = kSizes[reg[16] & 3], plane_h = kSizes[(reg[16] >> 4) & 3];
+        const int r = ((line + (int)(w[4] & 0xFFFF)) & (plane_h * 8 - 1)) >> 3;
+        if (water_rows.any(vdp, (reg[2] & 0x38) << 10, plane_w, r, water_on ? water_mask.data() : nullptr,
+                           pictures_on ? pic_index.data() : nullptr))
+            water_top = std::min(water_top, row_at), water_bottom = std::max(water_bottom, row_at + 1);
+    }
 
     // The strip rules' remapped pixels (render_line's per-pixel path, at scale 1).
     uint32_t* row = strip[row_at];
@@ -2440,6 +2751,40 @@ void GpuVdp::take_water(const Vdp& vdp)
     }
 }
 
+bool GpuVdp::WaterRows::any(const Vdp& vdp, int table, int cells, int r, const uint32_t* mask, const uint32_t* pictures)
+{
+    if (base != table || width != cells || vram_writes != vdp.vram_writes) {
+        base = table, width = cells, vram_writes = vdp.vram_writes;
+        std::memset(row, -1, sizeof(row));
+    }
+    if (row[r] < 0) {
+        row[r] = 0;
+        for (int c = 0; c < cells && !row[r]; c++) {
+            const int a = (table + (r * cells + c) * 2) & 0xFFFF;
+            const int tile = (vdp.vram[a] << 8 | vdp.vram[(a + 1) & 0xFFFF]) & 0x7FF;
+            row[r] = (mask && mask[tile]) || (pictures && pictures[tile]);
+        }
+    }
+    return row[r] != 0;
+}
+
+// The rows the water's passes draw (water_top to water_bottom, or all with remapped strips,
+// which may bring water from elsewhere); the others are cleared, as those passes would leave them.
+// Returns false when no row needs drawing.
+bool GpuVdp::water_scissor(int width)
+{
+    if (strip_used || strip_a_used)
+        return true;
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (water_top >= water_bottom)
+        return false;
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, water_top, width, water_bottom - water_top);
+    return true;
+}
+
 bool GpuVdp::PriorityRows::any(const Vdp& vdp, int table, int cells, int r)
 {
     if (base != table || width != cells || vram_writes != vdp.vram_writes) {
@@ -2464,15 +2809,26 @@ void GpuVdp::note_layers(const Vdp& vdp, int row_at, int width, bool window_line
     std::memcpy(reg, vdp.reg, sizeof(reg));
     reg[17] = w[2] & 0xFF, reg[18] = (w[2] >> 8) & 0xFF;   // (none when the row ignores the window)
     unsigned own = 0x03;
+    // Where across (the shader's ox) each layer's own pixels may be on this line: the planes'
+    // anywhere, the sprites' within their cells.
+    constexpr int kAll = 1 << 20;
+    int left[7], right[7];
+    for (int i = 0; i < 7; i++)
+        left[i] = i == 2 || i >= 5 ? kAll : -kAll, right[i] = i == 2 || i >= 5 ? -kAll : kAll;
     for (int i = 0; i < (int)(w[56] & 255); i++) {
         const uint32_t e = w[57 + 2 * i];
         const int first = (int)w[58 + 2 * i], cells_w = (int)((e >> 24) & 3) + 1;
         if (first >= width || first + cells_w * 8 <= 0)   // (outside the view: the shader's ox is 0 to width)
             continue;
-        own |= (e & (1u << 28)) ? 1u << 5 : (e & 0x8000) ? 1u << 6 : 1u << 2;
+        const int k = (e & (1u << 28)) ? 5 : (e & 0x8000) ? 6 : 2;
+        own |= 1u << k;
+        left[k] = std::min(left[k], first), right[k] = std::max(right[k], first + cells_w * 8);
     }
-    for (int k = 0; k < (int)w[289]; k++)           // overlays: drawn in a sprite layer
-        own |= (w[292 + 3 * k] >> 16) ? 1u << 6 : 1u << 2;
+    for (int k = 0; k < (int)w[289]; k++) {         // overlays: drawn in a sprite layer
+        const int j = (w[292 + 3 * k] >> 16) ? 6 : 2;
+        own |= 1u << j;
+        left[j] = -kAll, right[j] = kAll;
+    }
     static const int kSizes[4] = {32, 64, 32, 128};
     const int plane_w = kSizes[reg[16] & 3], plane_h = kSizes[(reg[16] >> 4) & 3];
     const int base_a = (reg[2] & 0x38) << 10, base_b = (reg[4] & 0x07) << 13;
@@ -2498,12 +2854,38 @@ void GpuVdp::note_layers(const Vdp& vdp, int row_at, int width, bool window_line
               shift_sb = (int)w[287];
     const int moves[7] = {shift_b, shift_a, shift_s, shift_b, shift_a, shift_sb, shift_s};
     unsigned maybe = own;
+    int fill_left[7], fill_right[7];
+    for (int i = 0; i < 7; i++)
+        fill_left[i] = (own >> i & 1) ? left[i] : kAll, fill_right[i] = (own >> i & 1) ? right[i] : -kAll;
     for (int j = 1; j < 7; j++)
         if (own & 1u << j)
             for (int i = 0; i < j; i++)
-                if (moves[i] == moves[j])
+                if (moves[i] == moves[j]) {
                     maybe |= 1u << i;
+                    fill_left[i] = std::min(fill_left[i], left[j]), fill_right[i] = std::max(fill_right[i], right[j]);
+                }
     layer_maybe |= maybe;
+    for (int i = 0; i < 7; i++) {
+        if (!(maybe >> i & 1))
+            continue;
+        LayerBox& b = layer_box[i];
+        b.top = std::min(b.top, row_at), b.bottom = std::max(b.bottom, row_at + 1);
+        b.left = std::min(b.left, fill_left[i]), b.right = std::max(b.right, fill_right[i]);
+    }
+}
+
+bool GpuVdp::layer_area(int i, int area[4]) const
+{
+    // Layers 0 and 1 (the planes, low) fill nearly every picture, and layer 0 also has the side
+    // borders' black on rows with the display off, which note_layers doesn't see: all of them.
+    const LayerBox& b = layer_box[i];
+    if (i < 2 || strip_used || hd || rot_any || (i == 6 && storm_drawn) || b.top >= b.bottom || b.left >= b.right)
+        return false;                               // (strips, packs, turned pictures, rain: all of it)
+    area[0] = std::clamp(b.left + last_start, 0, layer_width);
+    area[1] = b.top;
+    area[2] = std::clamp(b.right + last_start, 0, layer_width);
+    area[3] = b.bottom;
+    return true;
 }
 
 void GpuVdp::collect_query()
@@ -2675,7 +3057,19 @@ void GpuVdp::take_rotated(const Vdp& vdp)
     if (words != rot_words) {
         rot_words.swap(words);
         rot_changed = true;
+        rot_words_any = std::any_of(rot_words.begin(), rot_words.end(), [](uint32_t w) { return w != 0; });
     }
+    rot_any = rot_words_any || !vdp.rotated.empty();   // (capture_line marks turned sprites by vdp.rotated)
+    // Which effects the shader finds here (each reads its own count or flag), for draw's program.
+    const uint32_t* row33 = &rot_words[(size_t)33 * kRotWidth];
+    rot_features = (!vdp.rotated.empty() ? gpu_shader::kTurned : 0u)
+                 | (rot_words[128] ? gpu_shader::kSpinners : 0u) | (row33[864] ? gpu_shader::kShutters : 0u)
+                 | (row33[910] ? gpu_shader::kChains : 0u) | (row33[900] ? gpu_shader::kBuds : 0u)
+                 | (rot_words[1003] ? gpu_shader::kDrums : 0u) | (rot_words[940] ? gpu_shader::kCyclers : 0u)
+                 | (rot_words[840] ? gpu_shader::kGliders : 0u);
+    // Anything else in the words (pictures turned with no sprite to show them) goes to the full one.
+    if (rot_words_any && rot_features == 0)
+        rot_features = gpu_shader::kAllFeatures;
 }
 
 void GpuVdp::upload()
@@ -2947,67 +3341,140 @@ void GpuVdp::take_pack(const Vdp& vdp)
 void GpuVdp::draw(int start, int count, int view_left, int pass, bool black_border)
 {
     glDisable(GL_BLEND);
-    glDisable(GL_SCISSOR_TEST);
-    glUseProgram(program);
-    glUniform1i(glGetUniformLocation(program, "vram"), 1);
-    glUniform1i(glGetUniformLocation(program, "lines"), 2);
-    glUniform1i(glGetUniformLocation(program, "strips"), 3);
-    glUniform1i(glGetUniformLocation(program, "start"), start);
-    glUniform1i(glGetUniformLocation(program, "count"), count);
-    glUniform1i(glGetUniformLocation(program, "scale"), layered ? 1 : scale);
-    glUniform1i(glGetUniformLocation(program, "view_left"), view_left);
-    glUniform1i(glGetUniformLocation(program, "strip_on"), strip_used ? 1 : 0);
-    glUniform1i(glGetUniformLocation(program, "strip_left"), strip_left);
-    glUniform1i(glGetUniformLocation(program, "layered"), pass);
-    glUniform1i(glGetUniformLocation(program, "black_border"), black_border ? 1 : 0);
+    // (the scissor as the caller left it: water_scissor)
+    // The lean program unless Smooth Animation or an art pack has something to draw (the water's
+    // first pass never has): Adreno GPUs run the full one far slower, even where its extra code
+    // is skipped (stage 25 in HQ2x layers on a OnePlus 9: 14.6 ms a picture, at times only
+    // 30 pictures/s, against 10.9).
+    // Older drivers (the Razer Phone 2's Adreno 630) run even the full one's unused parts slowly
+    // (stage 26: 187 ms a picture), so Smooth Animation draws with the smallest program that has
+    // what the picture shows (gpu_shader::program_for).
+    // (`hd` is also on for Smooth Animation's 4x pictures: only an art pack's own pass needs its code.)
+    const bool pack_code = pack && hd && pass == 0;
+    const unsigned prog = pass == 4 || !(hd || rot_any) ? lean_program
+                        : pack_code || !rot_any ? program : gpu_shader::program_for(rot_features);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "vram"), 1);
+    glUniform1i(glGetUniformLocation(prog, "lines"), 2);
+    glUniform1i(glGetUniformLocation(prog, "strips"), 3);
+    glUniform1i(glGetUniformLocation(prog, "start"), start);
+    glUniform1i(glGetUniformLocation(prog, "count"), count);
+    glUniform1i(glGetUniformLocation(prog, "scale"), layered ? 1 : scale);
+    glUniform1i(glGetUniformLocation(prog, "view_left"), view_left);
+    glUniform1i(glGetUniformLocation(prog, "strip_on"), strip_used ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "strip_left"), strip_left);
+    glUniform1i(glGetUniformLocation(prog, "layered"), pass);
+    glUniform1i(glGetUniformLocation(prog, "black_border"), black_border ? 1 : 0);
     const GLuint tables[5] = {water_tex, pic_index_tex, pics_tex, b_rgb_tex, overlay_tex};
     static const char* const kNames[5] = {"water_mask", "pic_index", "pics", "b_rgb", "overlay_px"};
     for (int i = 0; i < 5; i++) {
         glActiveTexture(GL_TEXTURE0 + 4 + i);
         glBindTexture(GL_TEXTURE_2D, tables[i]);
-        glUniform1i(glGetUniformLocation(program, kNames[i]), 4 + i);
+        glUniform1i(glGetUniformLocation(prog, kNames[i]), 4 + i);
     }
     for (int i = 0; i < 2; i++) {
         glActiveTexture(GL_TEXTURE0 + 9 + i);
         glBindTexture(GL_TEXTURE_2D, pass == 4 ? 0 : water_pre_tex[i]);
-        glUniform1i(glGetUniformLocation(program, i ? "water_pre1" : "water_pre0"), 9 + i);
+        glUniform1i(glGetUniformLocation(prog, i ? "water_pre1" : "water_pre0"), 9 + i);
     }
-    glUniform1i(glGetUniformLocation(program, "water_pre_on"), water_on || pictures_on ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "water_pre_on"), water_on || pictures_on ? 1 : 0);
     glActiveTexture(GL_TEXTURE0 + 11);
     glBindTexture(GL_TEXTURE_2D, edge_tex);
-    glUniform1i(glGetUniformLocation(program, "edge_table"), 11);
-    glUniform1i(glGetUniformLocation(program, "edges_on"), edges_on ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "edge_table"), 11);
+    glUniform1i(glGetUniformLocation(prog, "edges_on"), edges_on ? 1 : 0);
     glActiveTexture(GL_TEXTURE0 + 12);
     glBindTexture(GL_TEXTURE_2D, recolor_tex);
-    glUniform1i(glGetUniformLocation(program, "recolor"), 12);
-    glUniform1i(glGetUniformLocation(program, "recolor_tile"), recolor_first);
-    glUniform1i(glGetUniformLocation(program, "recolor_tiles"), recolor_count);
+    glUniform1i(glGetUniformLocation(prog, "recolor"), 12);
+    glUniform1i(glGetUniformLocation(prog, "recolor_tile"), recolor_first);
+    glUniform1i(glGetUniformLocation(prog, "recolor_tiles"), recolor_count);
     glActiveTexture(GL_TEXTURE0 + 13);
     glBindTexture(GL_TEXTURE_2D, strip_a_tex);
-    glUniform1i(glGetUniformLocation(program, "strip_a"), 13);
-    glUniform1i(glGetUniformLocation(program, "strip_a_on"), strip_a_used ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "strip_a"), 13);
+    glUniform1i(glGetUniformLocation(prog, "strip_a_on"), strip_a_used ? 1 : 0);
     const bool hd_pass = pack && hd && pass == 0;
     glActiveTexture(GL_TEXTURE0 + 14);
     glBindTexture(GL_TEXTURE_2D, hd_table_tex);
-    glUniform1i(glGetUniformLocation(program, "hd_table"), 14);
+    glUniform1i(glGetUniformLocation(prog, "hd_table"), 14);
     glActiveTexture(GL_TEXTURE0 + 15);
     glBindTexture(GL_TEXTURE_2D_ARRAY, hd_atlas_tex);
-    glUniform1i(glGetUniformLocation(program, "hd_atlas"), 15);
-    glUniform1i(glGetUniformLocation(program, "hd_on"), hd_pass ? 1 : 0);
-    glUniform1i(glGetUniformLocation(program, "hd_scale"), pack ? pack->scale : 1);
-    glUniform1i(glGetUniformLocation(program, "hd_ref_row"), hd_ref_row);
+    glUniform1i(glGetUniformLocation(prog, "hd_atlas"), 15);
+    glUniform1i(glGetUniformLocation(prog, "hd_on"), hd_pass ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "hd_scale"), pack ? pack->scale : 1);
+    glUniform1i(glGetUniformLocation(prog, "hd_ref_row"), hd_ref_row);
     static const bool art_debug = SDL_getenv("COI_ART_DEBUG") != nullptr;
-    glUniform1i(glGetUniformLocation(program, "hd_debug"), art_debug ? 1 : 0);
-    glUniform1i(glGetUniformLocation(program, "vscale"), hd && pass == 0 ? kHdScale : 1);
+    glUniform1i(glGetUniformLocation(prog, "hd_debug"), art_debug ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "vscale"), hd && pass == 0 ? hd_scale : 1);
     glActiveTexture(GL_TEXTURE0 + 16);
     glBindTexture(GL_TEXTURE_2D, rot_tex);
-    glUniform1i(glGetUniformLocation(program, "rot_tex"), 16);
+    glUniform1i(glGetUniformLocation(prog, "rot_tex"), 16);
+    if (prog != lean_program)
+        effect_uniforms(prog);
     glActiveTexture(GL_TEXTURE0);
-    glUniform1i(glGetUniformLocation(program, "water_on"), water_on ? 1 : 0);
-    glUniform1i(glGetUniformLocation(program, "pictures_on"), pictures_on ? 1 : 0);
-    glUniform1i(glGetUniformLocation(program, "b_rgb_on"), b_rgb_on ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "water_on"), water_on ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "pictures_on"), pictures_on ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "b_rgb_on"), b_rgb_on ? 1 : 0);
     glBindVertexArray(vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+// Smooth Animation's counts, places and turned pictures' heads from rot_words as uniforms too
+// (the shader's "spin_n" ... "turn_clip_at"), so the many pixels without any of them pass them
+// over without reading rot_tex.
+void GpuVdp::effect_uniforms(unsigned prog)
+{
+    static const std::vector<uint32_t> kNone((size_t)kRotWidth * kRotRows, 0u);
+    const uint32_t* w = rot_words.size() == kNone.size() ? rot_words.data() : kNone.data();
+    const uint32_t* row33 = w + (size_t)33 * kRotWidth;
+    auto f = [](uint32_t bits) { float v; std::memcpy(&v, &bits, 4); return v; };
+    auto loc = [prog](const char* name) { return glGetUniformLocation(prog, name); };
+    const int spinners = (int)std::min<uint32_t>(w[128], 2), cyclers = (int)std::min<uint32_t>(w[940], 4);
+    const int chains = (int)std::min<uint32_t>(row33[910], 8), drums = (int)std::min<uint32_t>(w[1003], 3);
+    const int gliders = (int)std::min<uint32_t>(w[840], 12);
+    GLint first[2] = {}, plane[2] = {}, len[8] = {}, anchor[8] = {}, pic[8 * 4] = {}, clip_size[8 * 2] = {};
+    GLuint set[4] = {}, chain[8] = {}, dpos[3] = {}, dsize[3] = {}, dtiles[3] = {}, gpos[12] = {};
+    float rot[8 * 4] = {}, clip_at[8 * 2] = {};
+    for (int k = 0; k < spinners; k++)
+        first[k] = (GLint)w[129 + k * 304], plane[k] = (GLint)w[129 + k * 304 + 14];
+    for (int k = 0; k < cyclers; k++)
+        set[k] = w[941 + k * 14 + 5];
+    for (int k = 0; k < chains; k++) {
+        const uint32_t* c = w + (size_t)(52 + k * 4) * kRotWidth + kRotPictures;   // (chain_word's first words)
+        chain[k] = c[0], len[k] = (GLint)c[1], anchor[k] = (GLint)c[2];
+    }
+    for (int k = 0; k < drums; k++)
+        dpos[k] = w[1004 + k * 6], dsize[k] = w[1004 + k * 6 + 1], dtiles[k] = w[1004 + k * 6 + 3];
+    for (int k = 0; k < gliders; k++)
+        gpos[k] = w[841 + k * 8];
+    for (int k = 0; k < kRotMax; k++) {
+        const uint32_t* h = w + k * 16;
+        for (int i = 0; i < 4; i++)
+            rot[k * 4 + i] = f(h[i]), pic[k * 4 + i] = (GLint)h[i == 3 ? 7 : 4 + i];
+        clip_size[k * 2] = (GLint)h[8], clip_size[k * 2 + 1] = (GLint)h[9];
+        clip_at[k * 2] = f(h[10]), clip_at[k * 2 + 1] = f(h[11]);
+    }
+    glUniform1i(loc("spin_n"), spinners);
+    glUniform1i(loc("cycle_n"), cyclers);
+    glUniform1iv(loc("spin_first"), 2, first);
+    glUniform1iv(loc("spin_plane"), 2, plane);
+    glUniform1uiv(loc("cycle_set"), 4, set);
+    glUniform1i(loc("shut_on"), (GLint)row33[kRotPictures]);
+    glUniform1i(loc("shut_first"), (GLint)row33[kRotPictures + 1]);
+    glUniform1i(loc("bud_on"), (GLint)row33[900]);
+    glUniform1i(loc("bud_first"), (GLint)row33[901]);
+    glUniform1i(loc("chain_n"), chains);
+    glUniform1uiv(loc("chain_pos"), 8, chain);
+    glUniform1iv(loc("chain_len"), 8, len);
+    glUniform1iv(loc("chain_anchor"), 8, anchor);
+    glUniform1i(loc("drum_n"), drums);
+    glUniform1uiv(loc("drum_pos"), 3, dpos);
+    glUniform1uiv(loc("drum_size"), 3, dsize);
+    glUniform1uiv(loc("drum_tiles"), 3, dtiles);
+    glUniform1i(loc("glide_n"), gliders);
+    glUniform1uiv(loc("glide_pos"), 12, gpos);
+    glUniform4fv(loc("turn_rot"), 8, rot);
+    glUniform4iv(loc("turn_pic"), 8, pic);
+    glUniform2iv(loc("turn_clip_size"), 8, clip_size);
+    glUniform2fv(loc("turn_clip_at"), 8, clip_at);
 }
 
 void GpuVdp::water_prepass(int view_left)
@@ -3018,16 +3485,19 @@ void GpuVdp::water_prepass(int view_left)
     glBindFramebuffer(GL_FRAMEBUFFER, water_pre_fbo);
     glDrawBuffers(2, kTargets);
     glViewport(0, 0, kWaterWidth, rows);
-    draw(0, kWaterWidth, view_left, 4, false);
+    if (water_scissor(kWaterWidth))
+        draw(0, kWaterWidth, view_left, 4, false);
+    glDisable(GL_SCISSOR_TEST);
 }
 
 void GpuVdp::render(int width, int start, int count, int view_left)
 {
     collect_query();
+    glDisable(GL_SCISSOR_TEST);
     last_start = start, last_count = count, last_view_left = view_left;
     upload();
     water_prepass(view_left);
-    const int out_rows = rows * (hd ? kHdScale : 1);
+    const int out_rows = rows * (hd ? hd_scale : 1);
     if (width != target_width || out_rows != target_rows) {
         glBindTexture(GL_TEXTURE_2D, target);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -3058,6 +3528,7 @@ void GpuVdp::render(int width, int start, int count, int view_left)
 void GpuVdp::render_layers(int width, int start, int count, int view_left, bool black_border)
 {
     collect_query();
+    glDisable(GL_SCISSOR_TEST);
     last_start = start, last_count = count, last_view_left = view_left;
     storm_drawn = false;
     upload();
@@ -3075,9 +3546,9 @@ void GpuVdp::render_layers(int width, int start, int count, int view_left, bool 
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, rows, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         }
-        for (int pass = 0; pass < 2; pass++) {
+        for (int pass = 0; pass < (g_layers7 ? 1 : 2); pass++) {
             glBindFramebuffer(GL_FRAMEBUFFER, layer_fbo[pass]);
-            const int first = pass * 4, n = pass ? kLayerCount - 4 : 4;
+            const int first = pass * 4, n = g_layers7 ? kLayerCount : pass ? kLayerCount - 4 : 4;
             for (int i = 0; i < n; i++)
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, layer_tex[first + i], 0);
             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
@@ -3109,16 +3580,27 @@ void GpuVdp::render_layers(int width, int start, int count, int view_left, bool 
     glViewport(0, 0, width, rows);
     if (query && timed)
         glBeginQuery(GL_TIME_ELAPSED, query);
-    for (int pass = 0; pass < 2; pass++) {
-        glBindFramebuffer(GL_FRAMEBUFFER, layer_fbo[pass]);
-        glDrawBuffers(4, pass ? kTargets3 : kTargets);
-        draw(start, count, view_left, pass + 1, black_border);
+    static const GLenum kTargets7[kLayerCount] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2,
+                                                  GL_COLOR_ATTACHMENT0 + 3, GL_COLOR_ATTACHMENT0 + 4, GL_COLOR_ATTACHMENT0 + 5,
+                                                  GL_COLOR_ATTACHMENT0 + 6};
+    if (g_layers7) {                                // all seven in one pass
+        glBindFramebuffer(GL_FRAMEBUFFER, layer_fbo[0]);
+        glDrawBuffers(kLayerCount, kTargets7);
+        draw(start, count, view_left, 1, black_border);
+    } else {
+        for (int pass = 0; pass < 2; pass++) {
+            glBindFramebuffer(GL_FRAMEBUFFER, layer_fbo[pass]);
+            glDrawBuffers(4, pass ? kTargets3 : kTargets);
+            draw(start, count, view_left, pass + 1, black_border);
+        }
     }
     water_drawn = water_on || pictures_on;          // (Smooth Water: its two layers)
     if (water_drawn) {
         glBindFramebuffer(GL_FRAMEBUFFER, water_fbo);
         glDrawBuffers(2, kTargets);
-        draw(start, count, view_left, 3, black_border);
+        if (water_scissor(width))
+            draw(start, count, view_left, 3, black_border);
+        glDisable(GL_SCISSOR_TEST);
     }
     if (query && timed) {
         glEndQuery(GL_TIME_ELAPSED);
@@ -3130,8 +3612,8 @@ void GpuVdp::render_layers(int width, int start, int count, int view_left, bool 
 void GpuVdp::read_layer(int i, std::vector<uint32_t>& argb)
 {
     argb.resize((size_t)layer_width * layer_rows);
-    glBindFramebuffer(GL_FRAMEBUFFER, layer_fbo[i / 4]);
-    glReadBuffer(GL_COLOR_ATTACHMENT0 + i % 4);
+    glBindFramebuffer(GL_FRAMEBUFFER, layer_fbo[g_layers7 ? 0 : i / 4]);
+    glReadBuffer(GL_COLOR_ATTACHMENT0 + (g_layers7 ? i : i % 4));
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
 #ifdef __ANDROID__
     glReadPixels(0, 0, layer_width, layer_rows, GL_RGBA, GL_UNSIGNED_BYTE, argb.data());
@@ -3431,7 +3913,7 @@ void GpuVdp::draw_storm(const storm::Picture& p)
         storm_drawn = true;
     } else {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        width = target_width, out_rows = target_rows, vscale = hd ? kHdScale : 1, scale_used = scale;
+        width = target_width, out_rows = target_rows, vscale = hd ? hd_scale : 1, scale_used = scale;
         if (!line_shifts(std::min(rows - 1, 100), sub_a, sub_b))
             sub_a = 0;
         glEnable(GL_BLEND);

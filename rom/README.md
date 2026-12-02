@@ -2,7 +2,7 @@
 
 Put your own dump of the US release here. It is ignored by git and must never be committed.
 
-Expected file: any name ending in `.bin`, 524,288 bytes.
+Expected file: any name ending in `.bin`, `.gen` or `.md`, 524,288 bytes; or an `.smd` copier dump (a 512-byte header, then the ROM in 16 KB interleaved blocks), which the port puts back in order as it loads.
 
 | Hash  | Value                                      |
 |-------|--------------------------------------------|

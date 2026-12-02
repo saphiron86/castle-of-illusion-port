@@ -1,7 +1,7 @@
 // Castle of Illusion PC port: runs the original 68000 code on Musashi, with a
 // C++ VDP and an SDL3 front end.
 //
-// Usage: coi [rom.bin] [--stage N] [--frames N] [--dump out.ppm] [--press BUTTON@FIRST-LAST ...]
+// Usage: coi [rom: .bin, .gen, .md or .smd][--stage N] [--frames N] [--dump out.ppm] [--press BUTTON@FIRST-LAST ...]
 //   --stage N    start the first level of a new game at stage N (1-28), see docs/stages.md
 //   --show-state show the GameState in the window title
 //   --no-widescreen start at the original 320 x 224 (the F1 menu can switch it later)
@@ -118,6 +118,7 @@
 #include "display.h"
 #include "fade.h"
 #include "gpu_vdp.h"
+#include "rom_file.h"
 #include "interp.h"
 #include "smooth_animation.h"
 #include "storm.h"
@@ -143,6 +144,7 @@ constexpr bool kEscapeIsBack = false;
 #include "stages.h"
 #include "state_io.h"
 #include "vdp.h"
+#include "workers.h"
 
 extern "C" {
 #include "m68k.h"
@@ -293,8 +295,9 @@ bool g_overscan_wanted = false;                     // co-op level play with zoo
 bool g_overscan = false;                            // this frame is drawn so
 int g_overscan_above = 0;                           // of its kOverscanRows, the rows above the view
 int g_frame_rows = Vdp::kScreenHeight;
-bool g_scroll_replay = false;                       // smooth_scroll repeats an answer (the second pass)
-bool g_scroll_replay_own = false;                   // ... this line's own (lines above the view)
+// (Per thread: worker threads draw lines with their own; see RenderJob.)
+thread_local bool g_scroll_replay = false;          // smooth_scroll repeats an answer (the second pass)
+thread_local bool g_scroll_replay_own = false;      // ... this line's own (lines above the view)
 // The line whose scrolling a line being drawn follows: its own, except that Co-op Zoom's lines
 // under the HUD (the second pass, g_scroll_replay) follow the last line of play, as their
 // scroll does (Vdp::line_scroll). With High Refresh Interpolation they took the HUD's lines'
@@ -315,7 +318,7 @@ std::vector<uint32_t> g_water_layers[2];            // Smooth Water: plane A's w
 static_assert(LayeredFrame::kLayers == Vdp::LineLayers::kCount, "layer counts differ");
 float g_line_shifts[kFrameRows * 4];                // per frame row
 uint32_t g_line_backdrop[kFrameRows];
-int g_layer_clip_left = 0, g_layer_clip_right = 0;
+std::atomic<int> g_layer_clip_left{0}, g_layer_clip_right{0};   // (set by every line, on any thread)
 constexpr int kLines = 262;                         // NTSC
 constexpr int kCyclesPerLine = 488;                 // 7.67 MHz / 59.92 Hz / 262 lines
 constexpr double kFrameSeconds = 1.0 / 59.92;
@@ -422,24 +425,48 @@ std::vector<std::filesystem::path> files_in(const std::filesystem::path& dir, co
     return files;
 }
 
-std::vector<uint8_t> load_rom(const std::string& explicit_path)
+// The ROM: the file given, or the first in a rom/ folder that holds the game (rom_file.h: .bin,
+// .gen, .md or .smd), the US release first if there are several. `us` says whether it is the US
+// release (the one the port is made for).
+std::vector<uint8_t> load_rom(const std::string& explicit_path, bool& us)
 {
     std::vector<std::filesystem::path> candidates;
     if (!explicit_path.empty())
         candidates.push_back(explicit_path);
     else
-        for (const auto& dir : search_dirs("rom"))
-            for (const auto& file : files_in(dir, ".bin"))
-                candidates.push_back(file);
+        for (const auto& dir : search_dirs("rom")) {
+            std::vector<std::filesystem::path> files;
+            std::error_code error;
+            if (std::filesystem::is_directory(dir, error))
+                for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error))
+                    if (rom_file::known_extension(it->path().extension().string()))
+                        files.push_back(it->path());
+            std::sort(files.begin(), files.end());
+            candidates.insert(candidates.end(), files.begin(), files.end());
+        }
+    std::vector<uint8_t> first;
+    std::filesystem::path first_path;
     for (const auto& path : candidates) {
         std::ifstream file(path, std::ios::binary);
-        std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        if (data.size() == 0x80000) {
+        std::vector<uint8_t> rom = rom_file::to_plain(
+            std::vector<uint8_t>((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()));
+        if (rom.empty())
+            continue;
+        if (rom_file::crc32(rom) == rom_file::kUsCrc32) {
             std::printf("ROM: %s\n", path.string().c_str());
-            return data;
+            us = true;
+            return rom;
+        }
+        if (first.empty()) {
+            first = std::move(rom);
+            first_path = path;
         }
     }
-    return {};
+    us = false;
+    if (!first.empty())
+        std::printf("ROM: %s (not the US release the port is made for: it may not work properly)\n",
+                    first_path.string().c_str());
+    return first;
 }
 
 // Looks for an MD+ pack in mdplus/ and loads the first that fits: its patched ROM must be this
@@ -782,6 +809,173 @@ void frame_line_passes(Vdp& vdp, int line, Draw draw)
 void render_frame_line(Vdp& vdp, int line, uint32_t* pixels, bool wide)
 {
     frame_line_passes(vdp, line, [&](int row) { render_line(vdp, line, row, pixels, wide); });
+}
+
+// The CPU line renderer on worker threads (--vdp-threads N; 0: none). Each row of a picture is
+// a job: the line's state as the row is reached (VRAM, CRAM, VSRAM, registers and the passes'
+// settings) is copied, and a worker draws it with a Vdp of its own that has the drawing Vdp's
+// settings (Vdp::copy_render_settings). A game frame's rows are drawn while the 68000 runs the
+// lines after them, and the frame waits for them at its end; pictures between frames post all
+// their rows, then wait. What is drawn is the same, byte for byte, as drawing each row in turn.
+Workers g_render_workers;
+int g_render_threads = -1;                          // --vdp-threads; -1: the cores less one, at most 7
+struct RenderJob {
+    int line, row;
+    const uint8_t* vram;                            // a copy, as at this row
+    uint8_t reg[32];
+    uint16_t cram[64], vsram[40];
+    int sprite_y_shift;
+    bool sprite_masking, ignore_window, scroll_replay, scroll_replay_own;
+    int sub_a, sub_b;                               // a game frame's: smooth_scroll's answer, asked as the row came
+};
+constexpr int kMaxRenderJobs = 512;                 // (a frame has at most kFrameRows + kOverscanRows rows)
+struct RenderBatch {
+    RenderJob jobs[kMaxRenderJobs];
+    int count = 0;
+    bool active = false;
+    bool replay = false;                            // a game frame's: smooth_scroll answered in the job
+    const Vdp* settings = nullptr;                  // the Vdp drawing the picture (or its copy)
+    uint32_t* pixels = nullptr;
+    bool wide = false;
+    uint64_t number = 0;
+    // A game frame's VRAM copies: a new one for a row after any write to VRAM.
+    std::vector<std::unique_ptr<uint8_t[]>> vram;
+    int vram_used = 0;
+    uint32_t vram_writes = 0;
+};
+RenderBatch g_render_batch;
+Vdp g_render_settings(g_bus);                       // a game frame's settings, copied at its first row
+thread_local const RenderJob* t_render_job = nullptr;
+struct RenderWorker {
+    std::unique_ptr<Vdp> vdp;
+    uint64_t batch = 0;
+    const uint8_t* vram = nullptr;
+};
+std::vector<RenderWorker> g_render_worker_state;    // one per worker, and one for the waiting thread
+
+void start_render_workers()
+{
+    int n = g_render_threads;
+    if (n < 0)
+        n = std::clamp((int)std::thread::hardware_concurrency() - 1, 0, 7);
+    g_render_workers.start(n);
+    g_render_worker_state.clear();
+    g_render_worker_state.resize(n + 1);
+    for (RenderWorker& w : g_render_worker_state)
+        w.vdp = std::make_unique<Vdp>(g_bus);
+}
+
+void run_render_job(int index, int worker)
+{
+    const RenderBatch& b = g_render_batch;
+    const RenderJob& job = b.jobs[index];
+    RenderWorker& w = g_render_worker_state[worker];
+    Vdp& v = *w.vdp;
+    if (w.batch != b.number) {
+        v.copy_render_settings(*b.settings);
+        v.recolor_mask_given = true;
+        if (b.replay && v.smooth_scroll)
+            v.smooth_scroll = [](int, int, int, int, int& sub_a, int& sub_b) {
+                sub_a = t_render_job->sub_a, sub_b = t_render_job->sub_b;
+            };
+        w.batch = b.number;
+        w.vram = nullptr;
+    }
+    if (w.vram != job.vram) {
+        std::memcpy(v.vram, job.vram, sizeof(v.vram));
+        w.vram = job.vram;
+    }
+    std::memcpy(v.reg, job.reg, sizeof(v.reg));
+    std::memcpy(v.cram, job.cram, sizeof(v.cram));
+    std::memcpy(v.vsram, job.vsram, sizeof(v.vsram));
+    v.sprite_y_shift = job.sprite_y_shift;
+    v.sprite_masking = job.sprite_masking;
+    v.ignore_window = job.ignore_window;
+    g_scroll_replay = job.scroll_replay;
+    g_scroll_replay_own = job.scroll_replay_own;
+    t_render_job = &job;
+    render_line(v, job.line, job.row, b.pixels, b.wide);
+    g_scroll_replay = g_scroll_replay_own = false;
+}
+
+// Starts a batch of rows drawn as `settings` draws them (copied: the Vdp goes on drawing or
+// running while its rows are drawn). replay: smooth_scroll's answers are given in the jobs.
+void begin_render_batch(const Vdp& settings, bool replay, uint32_t* pixels, bool wide)
+{
+    RenderBatch& b = g_render_batch;
+    b.count = 0;
+    b.active = true;
+    b.replay = replay;
+    b.pixels = pixels;
+    b.wide = wide;
+    b.number++;
+    b.vram_used = 0;
+    g_render_settings.copy_render_settings(settings);
+    b.settings = &g_render_settings;
+    g_render_workers.begin(run_render_job);
+}
+
+// Posts row `row` of `line` with `vdp`'s line state now: its VRAM is `vram`, or (nullptr) a copy
+// of its own, taken again whenever it has changed. sub_a, sub_b: the shifts (replay).
+void post_render_row(const Vdp& vdp, int line, int row, const uint8_t* vram, int sub_a = 0, int sub_b = 0)
+{
+    RenderBatch& b = g_render_batch;
+    if (b.count == kMaxRenderJobs)                  // (never: a frame has fewer rows)
+        return;
+    RenderJob& job = b.jobs[b.count];
+    if (!vram) {
+        if (b.vram_used == 0 || vdp.vram_writes != b.vram_writes) {
+            if (b.vram_used == (int)b.vram.size())
+                b.vram.push_back(std::make_unique<uint8_t[]>(0x10000));
+            std::memcpy(b.vram[b.vram_used++].get(), vdp.vram, 0x10000);
+            b.vram_writes = vdp.vram_writes;
+        }
+        vram = b.vram[b.vram_used - 1].get();
+    }
+    job.line = line, job.row = row, job.vram = vram;
+    std::memcpy(job.reg, vdp.reg, sizeof(job.reg));
+    std::memcpy(job.cram, vdp.cram, sizeof(job.cram));
+    std::memcpy(job.vsram, vdp.vsram, sizeof(job.vsram));
+    job.sprite_y_shift = vdp.sprite_y_shift;
+    job.sprite_masking = vdp.sprite_masking;
+    job.ignore_window = vdp.ignore_window;
+    job.scroll_replay = g_scroll_replay, job.scroll_replay_own = g_scroll_replay_own;
+    job.sub_a = sub_a, job.sub_b = sub_b;
+    b.count++;
+    g_render_workers.post();
+}
+
+// Waits for the batch's rows, if one is under way.
+void finish_render_batch()
+{
+    if (!g_render_batch.active)
+        return;
+    g_render_workers.wait();
+    g_render_batch.active = false;
+}
+
+// The first row of a picture for the workers: line 0 builds Co-op's recolour mask as
+// render_line would, so the workers are given it; then the batch starts.
+void begin_picture_rows(Vdp& vdp, int line, bool replay, uint32_t* pixels, bool wide)
+{
+    if (g_render_batch.active)
+        return;
+    if (line == 0 && vdp.recolor_tile >= 0 && (vdp.reg[1] & 0x40)) {
+        const bool h40 = vdp.reg[12] & 0x01;
+        vdp.build_recolor_mask(h40 ? (vdp.reg[5] & 0x7E) << 9 : (vdp.reg[5] & 0x7F) << 9, h40 ? 80 : 64);
+    }
+    begin_render_batch(vdp, replay, pixels, wide);
+}
+
+// A game frame's row for the workers, with smooth_scroll asked here (it keeps a history) unless
+// the shifts are given.
+void post_frame_row(Vdp& vdp, int line, int row, uint32_t* pixels, bool wide, bool shifts_given = false,
+                    int sub_a = 0, int sub_b = 0)
+{
+    begin_picture_rows(vdp, line, true, pixels, wide);
+    if (!shifts_given)
+        vdp.scroll_shifts(line, g_layered ? 1 : g_scale, g_layered, kSubpixels, sub_a, sub_b);
+    post_render_row(vdp, line, row, nullptr, sub_a, sub_b);
 }
 
 // Smooth Water: the big waterfalls of stages 11-13 flow by palette cycling: every 3 frames
@@ -1850,7 +2044,7 @@ GpuVdp* render_interpolated(uint32_t* pixels, double back)
     GpuVdp* gpu = g_gpu_between && gpu_vdp_plain(v) ? g_gpu_between : nullptr;
     if (gpu) {
         gpu->layered = g_layered;
-        gpu->scale = gpu->hd ? GpuVdp::kHdScale : g_layered ? 1 : g_scale;
+        gpu->scale = gpu->hd ? gpu->hd_scale : g_layered ? 1 : g_scale;
         gpu->begin_frame(g_frame_rows);
     }
     for (int line = 0; line < Vdp::kScreenHeight; line++) {
@@ -1865,10 +2059,17 @@ GpuVdp* render_interpolated(uint32_t* pixels, double back)
         frame_line_passes(v, line, [&](int row) {
             if (gpu)
                 gpu_capture(gpu, v, line, row, now.wide);
-            if (!gpu || g_gpu_check)
+            if (gpu && !g_gpu_check)
+                return;
+            if (g_render_workers.count() > 0) {     // (its callbacks are pure: drawn on the workers)
+                begin_picture_rows(v, line, false, pixels, now.wide);
+                post_render_row(v, line, row, v.vram);
+            } else {
                 render_line(v, line, row, pixels, now.wide);
+            }
         });
     }
+    finish_render_batch();
     if (gpu) {
         gpu_draw_and_check(gpu, now.wide, pixels, "picture between frames", g_gpu_between_pictures, g_gpu_between_differ);
         g_gpu_between_pictures++;
@@ -2130,8 +2331,21 @@ Uint64 g_time_video = 0, g_time_cpu = 0, g_time_sound = 0;
 int g_lock_changes = 0;
 int g_audio_min = 1 << 30, g_audio_max = 0, g_audio_clears = 0;   // sound queued, in bytes
 
-// The GPU's own time for each picture's drawing (GL_EXT_disjoint_timer_query), read back a few
-// pictures later so the CPU never waits for it: the total and the longest per log line.
+#ifndef __ANDROID__
+// On the desktop: the OpenGL 3.3 query calls the timer needs (core there), through SDL.
+using GLenum = unsigned;
+using GLuint = unsigned;
+using GLint = int;
+constexpr GLenum GL_QUERY_RESULT = 0x8866, GL_QUERY_RESULT_AVAILABLE = 0x8867;
+void (*glGenQueries)(int, GLuint*) = nullptr;
+void (*glBeginQuery)(GLenum, GLuint) = nullptr;
+void (*glEndQuery)(GLenum) = nullptr;
+void (*glGetQueryObjectuiv)(GLuint, GLenum, GLuint*) = nullptr;
+#endif
+
+// The GPU's own time for each picture's drawing (GL_EXT_disjoint_timer_query; core in desktop
+// OpenGL 3.3), read back a few pictures later so the CPU never waits for it: the total and the
+// longest per log line.
 struct GpuTimer {
     static constexpr GLenum kTimeElapsed = 0x88BF;  // GL_TIME_ELAPSED_EXT
     static constexpr int kQueries = 4;
@@ -2144,11 +2358,19 @@ struct GpuTimer {
 
     void init()
     {
+#ifdef __ANDROID__
         GLint extensions = 0;
         glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
         for (GLint i = 0; i < extensions; i++)
             if (std::strcmp((const char*)glGetStringi(GL_EXTENSIONS, i), "GL_EXT_disjoint_timer_query") == 0)
                 available = true;
+#else
+        glGenQueries = reinterpret_cast<decltype(glGenQueries)>(SDL_GL_GetProcAddress("glGenQueries"));
+        glBeginQuery = reinterpret_cast<decltype(glBeginQuery)>(SDL_GL_GetProcAddress("glBeginQuery"));
+        glEndQuery = reinterpret_cast<decltype(glEndQuery)>(SDL_GL_GetProcAddress("glEndQuery"));
+        glGetQueryObjectuiv = reinterpret_cast<decltype(glGetQueryObjectuiv)>(SDL_GL_GetProcAddress("glGetQueryObjectuiv"));
+        available = glGenQueries && glBeginQuery && glEndQuery && glGetQueryObjectuiv;
+#endif
         if (available)
             glGenQueries(kQueries, queries);
     }
@@ -2430,6 +2652,20 @@ int gpu_draw_and_check(GpuVdp* gpu, bool wide, const uint32_t* pixels, const cha
                     std::snprintf(name, sizeof(name), "layer %d, counted clear (CPU %08X)", i, g_layers[i][p]);
                     first = name, first_at = p;
                 }
+        // (And no pixel outside a layer's area: draw_layers upscales only within it.)
+        for (int i = 0; i < LayeredFrame::kLayers; i++) {
+            int a[4];
+            if (!gpu->layer_area(i, a))
+                continue;
+            for (int p = 0; p < n; p++) {
+                const int x = p % f.stride, y = p / f.stride;
+                if (g_layers[i][p] && (x < a[0] || x >= a[2] || y < a[1] || y >= a[3]) && !differ++) {
+                    static char name[80];
+                    std::snprintf(name, sizeof(name), "layer %d, outside its area (CPU %08X)", i, g_layers[i][p]);
+                    first = name, first_at = p;
+                }
+            }
+        }
         for (int i = 0; i < LayeredFrame::kLayers; i++) {
             gpu->read_layer(i, got);
             for (int p = 0; p < n; p++)
@@ -2490,8 +2726,12 @@ int gpu_draw_and_check(GpuVdp* gpu, bool wide, const uint32_t* pixels, const cha
 // One line's drawing: captured for the GPU, and drawn by the CPU unless the GPU draws it alone.
 void video_line(int line, uint32_t* pixels, bool wide)
 {
+    const bool threads = g_render_workers.count() > 0;
     if (!g_gpu) {
-        render_frame_line(g_vdp, line, pixels, wide);
+        if (threads)
+            frame_line_passes(g_vdp, line, [&](int row) { post_frame_row(g_vdp, line, row, pixels, wide); });
+        else
+            render_frame_line(g_vdp, line, pixels, wide);
         return;
     }
     // Each row the line is drawn into (overscan: some lines twice): captured, then drawn by the
@@ -2502,7 +2742,10 @@ void video_line(int line, uint32_t* pixels, bool wide)
         if (g_gpu_frame && !g_gpu_check)
             return;
         int sub_a, sub_b;
-        if (g_gpu_frame && g_gpu->line_shifts(row, sub_a, sub_b)) {
+        const bool given = g_gpu_frame && g_gpu->line_shifts(row, sub_a, sub_b);
+        if (threads) {
+            post_frame_row(g_vdp, line, row, pixels, wide, given, sub_a, sub_b);
+        } else if (given) {
             auto smooth = std::move(g_vdp.smooth_scroll);
             g_vdp.smooth_scroll = [&](int, int, int, int, int& a, int& b) { a = sub_a, b = sub_b; };
             render_line(g_vdp, line, row, pixels, wide);
@@ -2919,7 +3162,8 @@ void run_frame(uint32_t* pixels)
         // An art pack's frame: the flat picture at GpuVdp::kHdScale texels a game pixel each way.
         // Smooth Animation without a pack: the same size while a turned object shows.
         g_gpu->hd = g_gpu_between->hd = g_gpu_frame && !g_layered && g_art_allowed && (g_art_pack || !g_vdp.rotated.empty() || !g_vdp.spinners.empty() || !g_vdp.gliders.empty() || !g_vdp.cyclers.empty() || !g_vdp.drums.empty() || !g_vdp.shutters.empty() || !g_vdp.buds.empty() || !g_vdp.chains.empty());
-        g_gpu->scale = g_gpu->hd ? GpuVdp::kHdScale
+        g_gpu->hd_scale = g_gpu_between->hd_scale = g_art_pack ? GpuVdp::kHdScale : gpu_shader::animation_scale();
+        g_gpu->scale = g_gpu->hd ? g_gpu->hd_scale
                      : g_gpu_frame && !g_layered ? g_scale : 1;   // (other frames leave the smoother to the CPU)
         g_gpu->layered = g_gpu_frame && g_layered;
         g_gpu->begin_frame(g_frame_rows);
@@ -2961,6 +3205,7 @@ void run_frame(uint32_t* pixels)
 #endif
         TIMED(g_time_sound, g_sound.run(kZ80CyclesPerLine, g_audio));
     }
+    TIMED(g_time_video, finish_render_batch());     // (the worker threads' rows)
     storm::mix(g_audio, g_sound.sample_rate());     // Weather - Stage 4's thunder
 }
 
@@ -3516,6 +3761,28 @@ uint64_t machine_hash()
 #endif
         add(&value, 4);
     }
+    return h;
+}
+
+// --picture-hash: FNV-1a over the picture just drawn in `pixels` (the frame's rows), or with
+// layers (g_layered) over every layer, the water layers, the rows' shifts and backdrops.
+uint64_t picture_hash(const uint32_t* pixels)
+{
+    uint64_t h = 0xCBF29CE484222325ull;
+    auto add = [&h](const void* data, size_t size) {
+        for (size_t i = 0; i < size; i++)
+            h = (h ^ static_cast<const uint8_t*>(data)[i]) * 0x100000001B3ull;
+    };
+    if (!g_layered) {
+        add(pixels, (size_t)g_out_width * g_scale * g_frame_rows * sizeof(uint32_t));
+        return h;
+    }
+    for (const auto& layer : g_layers)
+        add(layer.data(), layer.size() * sizeof(uint32_t));
+    for (const auto& layer : g_water_layers)
+        add(layer.data(), layer.size() * sizeof(uint32_t));
+    add(g_line_shifts, (size_t)g_frame_rows * 4 * sizeof(float));
+    add(g_line_backdrop, (size_t)g_frame_rows * sizeof(uint32_t));
     return h;
 }
 
@@ -5933,6 +6200,9 @@ int main(int argc, char** argv)
 {
 #ifdef __ANDROID__
     log_output();
+#elif defined(__linux__)
+    if (argc == 2 && std::strcmp(argv[1], "--build-gpu-programs") == 0)   // (started by the game: gpu_vdp.cpp)
+        std::_Exit(gpu_shader::build_and_save() ? 0 : 1);
 #endif
     for (int i = 1; i < argc; i++)
         if (std::strcmp(argv[i], "--console") == 0)
@@ -5951,6 +6221,7 @@ int main(int argc, char** argv)
     int leave2_frame = -1;                          // --leave2: and leaves at this one
     std::vector<std::pair<int, int>> fast_forwards; // --fast-forward FIRST-LAST, in pictures
     std::string state_hash_path;                    // --state-hash: one line per game frame
+    std::string picture_hash_path;                  // --picture-hash: one line per picture drawn
     std::string save_state_path, load_state_path;   // --save-state-at N FILE, --load-state FILE
     int save_state_frame = -1;
     int gpu_vdp = 0;                                // --gpu-vdp 1, --gpu-vdp-check 2, --no-gpu-vdp -1
@@ -6176,6 +6447,10 @@ int main(int argc, char** argv)
             fast_forwards.push_back({std::atoi(spec.c_str()), std::atoi(spec.c_str() + dash + 1)});
         } else if (arg == "--state-hash" && i + 1 < argc) {
             state_hash_path = argv[++i];
+        } else if (arg == "--picture-hash" && i + 1 < argc) {
+            picture_hash_path = argv[++i];
+        } else if (arg == "--vdp-threads" && i + 1 < argc) {
+            g_render_threads = std::atoi(argv[++i]);
         } else if (arg == "--save-state-at" && i + 2 < argc) {
             save_state_frame = std::atoi(argv[++i]);
             save_state_path = argv[++i];
@@ -6184,21 +6459,30 @@ int main(int argc, char** argv)
         } else rom_path = arg;
     }
 
-    g_rom_original = load_rom(rom_path);
+    bool rom_is_us = false;
+    g_rom_original = load_rom(rom_path, rom_is_us);
 #ifdef __ANDROID__
-    if (g_rom_original.empty())                     // first start: ask for it
+    if (g_rom_original.empty()) {                   // first start: ask for it (checked there)
         g_rom_original = android_pick_rom();
+        rom_is_us = true;
+    }
     if (g_rom_original.empty())
         return 0;
 #endif
     if (g_rom_original.empty()) {
-        std::fprintf(stderr, "No 512 KB ROM found (pass a path, or put it in rom/).\n");
+        std::fprintf(stderr, "No ROM found (pass a path, or put it in rom/: a 512 KB .bin, .gen or .md, or an .smd).\n");
         if (headless_frames == 0)
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Castle of Illusion",
-                                     "No ROM found.\n\nPut your own dump of the US Genesis release (a 512 KB .bin file) "
-                                     "in the rom folder beside coi.exe, then start it again.", nullptr);
+                                     "No ROM found.\n\nPut your own dump of the US Genesis release (a .bin, .gen, .md "
+                                     "or .smd file) in the rom folder beside the game, then start it again.", nullptr);
         return 1;
     }
+#ifndef __ANDROID__                                 // (Android's picker asked when it was chosen)
+    if (!rom_is_us && headless_frames == 0)
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Castle of Illusion",
+                                 "The ROM found isn't the US Genesis release the port is made for (its CRC32 differs). "
+                                 "It may not work properly.", nullptr);
+#endif
     g_rom_cartridge = g_rom_original;
     {
         // Try each patch set on its own copy, to know which the menu can offer.
@@ -6358,6 +6642,7 @@ int main(int argc, char** argv)
     g_bus.sound = &g_sound;
     g_vdp.extend_plane_a = extend_plane_a;
     g_vdp.extend_plane_b = extend_plane_b;
+    start_render_workers();
     g_vdp.edge_tiles = {0x123, 0x124, 0x125, 0x12A, 0x12B, 0x130, 0x1B7};   // the forest's rock edge tiles (Clean Rock Edges)
     // Frame interpolation notes who writes each sprite and when the list reaches the VDP.
     g_bus.on_sprite_list_write = [](uint16_t address) {
@@ -6520,6 +6805,7 @@ int main(int argc, char** argv)
         if (between == 0 && g_gpu_check && interp_back >= 0)
             between = 3;                            // (checked as they're drawn)
         FILE* state_hash = state_hash_path.empty() ? nullptr : std::fopen(state_hash_path.c_str(), "w");
+        FILE* picture_hash_file = picture_hash_path.empty() ? nullptr : std::fopen(picture_hash_path.c_str(), "w");
         // --frames counts pictures. Each runs one game frame, or with --fast-forward held over
         // it during a story scene up to kFastForward (as the windowed loop does). --press,
         // --poke and the other per-frame options count game frames, as before.
@@ -6624,9 +6910,15 @@ int main(int argc, char** argv)
 #endif
             run_frame(pixels.data());
             gpu_vdp_finish(pixels.data(), frame, picture == headless_frames - 1);   // (read for --dump)
+            if (picture_hash_file)                  // game frame, picture (0: the frame's own), hash
+                std::fprintf(picture_hash_file, "%d 0 %016llx\n", frame, (unsigned long long)picture_hash(pixels.data()));
             if (between > 0 && g_interp.ready())    // pictures between frames, as at (between + 1) x 60 Hz
-                for (int n = 1; n <= between; n++)
+                for (int n = 1; n <= between; n++) {
                     render_interpolated(pixels.data(), 1.0 - (double)n / (between + 1));
+                    if (picture_hash_file)
+                        std::fprintf(picture_hash_file, "%d %d %016llx\n", frame, n,
+                                     (unsigned long long)picture_hash(pixels.data()));
+                }
             if (state_hash)                         // game frame, picture, machine_hash
                 std::fprintf(state_hash, "%d %d %016llx\n", frame, picture, (unsigned long long)machine_hash());
             if (frame == save_state_frame) {        // --save-state-at N FILE: as game frame N ends
@@ -6640,7 +6932,7 @@ int main(int argc, char** argv)
             if (hd_every > 0 && frame % hd_every == 0 && g_gpu && g_gpu->hd && g_gpu_frame) {
                 std::vector<uint32_t> hd;
                 g_gpu->read(hd);
-                const int w = g_gpu->picture_width(), h = g_gpu->picture_rows(), k = GpuVdp::kHdScale;
+                const int w = g_gpu->picture_width(), h = g_gpu->picture_rows(), k = g_gpu->hd_scale;
                 char stem[32];
                 std::snprintf(stem, sizeof(stem), "/f%06d.ppm", frame);
                 if (FILE* f = std::fopen((hd_every_dir + stem).c_str(), "wb"); f && !hd.empty()) {
@@ -6690,6 +6982,8 @@ int main(int argc, char** argv)
             write_wav(wav_path.c_str(), all_audio, g_sound.sample_rate());
         if (state_hash)
             std::fclose(state_hash);
+        if (picture_hash_file)
+            std::fclose(picture_hash_file);
 #ifdef COI_NATIVE_DEV
         native_dev_finish();
 #endif
@@ -7696,6 +7990,9 @@ int main(int argc, char** argv)
                     drawn_layers[i] = drawn->layer_texture(i);
                 frame.textures = drawn_layers;
                 frame.empty = drawn->empty_layers();
+                for (int i = 0; i < LayeredFrame::kLayers; i++)
+                    if (drawn->layer_area(i, frame.areas[i]))
+                        frame.has_area |= 1u << i;
                 if (drawn->has_water()) {
                     drawn_water[0] = drawn->water_texture(0), drawn_water[1] = drawn->water_texture(1);
                     frame.water_textures = drawn_water;

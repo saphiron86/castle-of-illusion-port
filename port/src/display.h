@@ -46,6 +46,10 @@ struct LayeredFrame {
     // `empty` says it is clear.
     const unsigned* textures = nullptr;
     unsigned empty = 0;         // (with textures) bit i: layer i is clear
+    // (With textures) bit i: layer i has pixels only within areas[i] (left, top, right, bottom,
+    // in texels, exclusive), so the upscalers work there alone; otherwise anywhere.
+    unsigned has_area = 0;
+    int areas[kLayers][4] = {};
     // With textures: Smooth Water's two layers as textures (RGBA, premultiplied; --gpu-vdp drew
     // them), or nullptr for none (`water` is not read).
     const unsigned* water_textures = nullptr;
@@ -110,6 +114,7 @@ public:
     void free_texture(unsigned texture);
 
 private:
+    void read_rgb(int x, int y, int width, int height, std::vector<uint8_t>& rgb);
     SDL_Window* window = nullptr;
     unsigned texture = 0, program = 0, vao = 0;
     int picture_x = 0, picture_y = 0, picture_w = 0, picture_h = 0;    // the last picture's area (GL, from the bottom)
@@ -118,9 +123,10 @@ private:
     unsigned crt_finish = 0, crt_half = 0, crt_half_fbo = 0;
     int crt_half_width = 0, crt_half_height = 0;
 
-    // One hqx run's textures: the pattern index, the enlarged colour and (for layers) alpha.
+    // One hqx run's textures: the pattern index and the enlarged colour (for layers, with the
+    // alpha in A: kHqxLayerBlend).
     struct HqxTarget {
-        unsigned index = 0, index_fbo = 0, color = 0, color_fbo = 0, alpha = 0, alpha_fbo = 0;
+        unsigned index = 0, index_fbo = 0, color = 0, color_fbo = 0;
         int width = 0, height = 0, scale = 0;
     };
     struct Layer {
@@ -134,9 +140,10 @@ private:
     static constexpr int kLayers = LayeredFrame::kLayers;
 
     bool init_hqx();
-    bool hqx_resize(HqxTarget& target, int width, int height, int scale, bool alpha);
+    bool hqx_resize(HqxTarget& target, int width, int height, int scale);
     void hqx_free(HqxTarget& target);
-    void hqx_run(HqxTarget& target, unsigned pass1, unsigned source, bool alpha, bool rgba_source = false);
+    void hqx_run(HqxTarget& target, unsigned pass1, unsigned source);
+    void hqx_layer(HqxTarget& target, unsigned source, unsigned fbo, const int* area);
     bool hqx_ready = false;
     int clean_edge_scale(int logical_width, int height) const;
     // cleanEdge's first pass's output, per source pixel: one for each layer and one for a whole
@@ -153,7 +160,7 @@ private:
     unsigned clean_edge = 0, clean_edge_draw = 0, clean_flat = 0, clean_flat_fbo = 0;
     int clean_flat_width = 0, clean_flat_height = 0;
     CleanCodes clean_codes[kLayers + 1];        // the layers', then a whole frame's
-    unsigned hqx_pass1 = 0, hqx_pass1_layer = 0, hqx_pass2 = 0, composite = 0, layer_merge = 0, hqx_lut[3] = {};
+    unsigned hqx_pass1 = 0, hqx_pass1_layer = 0, hqx_pass2 = 0, composite = 0, hqx_layer_blend = 0, layer_merge_blend = 0, hqx_lut[3] = {};
     HqxTarget hqx_flat;
     Layer layers[kLayers];
     unsigned line_shifts = 0, line_backdrop = 0;

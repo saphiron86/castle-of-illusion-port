@@ -11,6 +11,7 @@
 class Bus;
 class StateWriter;
 class StateReader;
+struct PlanePixel;              // (vdp.cpp)
 
 class Vdp {
 public:
@@ -362,6 +363,18 @@ public:
     // The line's horizontal scroll values for planes A and B, as the renderer reads them.
     void line_scroll(int line, int& hs_a, int& hs_b) const;
 
+    // For drawing lines elsewhere (worker threads): asks smooth_scroll about `line` exactly as
+    // render_line(line, ..., scale, layers) would (layered: with LineLayers, at sub_scale);
+    // false when render_line wouldn't ask (then sub_a and sub_b are 0).
+    bool scroll_shifts(int line, int scale, bool layered, int sub_scale, int& sub_a, int& sub_b) const;
+    // When set, render_line doesn't build recolor_mask on line 0: it was given (copied from the
+    // Vdp that built it).
+    bool recolor_mask_given = false;
+    // Copies everything render_line reads from `from` except the line state (VRAM, CRAM, VSRAM,
+    // registers, sprite_y_shift, sprite_masking, ignore_window), so a second Vdp draws its
+    // lines alike.
+    void copy_render_settings(const Vdp& from);
+
 private:
     friend class GpuVdp;        // (it resolves the widened strips' remapped pixels as render_line does)
     void do_dma();
@@ -370,27 +383,30 @@ private:
     int plane_pixel(int plane_base, int x, int y, int width_cells, int height_cells, bool& priority,
                     uint16_t* entry = nullptr) const;
     int entry_pixel(uint16_t entry, int x, int y, bool& priority) const;
+    void fetch_row(int base, int x, int y, int width_cells, int height_cells, PlanePixel* out, int n,
+                   uint16_t* entries = nullptr) const;
     int strip_pixel(int base, int x, int y, int width_cells, int height_cells, bool& priority,
                     uint16_t* entry = nullptr) const;
     int clean_black_edge(int a, int base, int x, int y, int width_cells, int height_cells) const;
-    // render_line's planes and compositing, without per-column vertical scroll.
     // The overlays on the current line: each one's row and the output pixel its column 0 is at.
     struct OverlayRow { const Overlay* overlay; int row, start; };
-    std::vector<OverlayRow> overlay_rows;
-    // The overlay colour (straight 0xAARRGGBB) at output pixel ox of the current line, 0 if
-    // none, and that overlay's priority.
-    uint32_t overlay_at(int ox, int scale, bool& priority) const;
+    // The overlay colour (straight 0xAARRGGBB) at output pixel ox of the line, 0 if none, and
+    // that overlay's priority.
+    static uint32_t overlay_at(const std::vector<OverlayRow>& overlay_rows, int ox, int scale, bool& priority);
+    // render_line's planes and compositing, without per-column vertical scroll. Several lines
+    // may be drawn at once (on different threads, each with its own Vdp): nothing here writes
+    // to the Vdp, and the scratch it needs is the thread's own.
     void render_pixels(int line, uint32_t* out, int width, int left, int scale, LineLayers* layers, uint32_t backdrop,
                        const uint8_t* sprite_pixel, const bool* sprite_priority, const bool* sprite_on_b, int sub_a,
                        int sub_b, int hs_a, int hs_b, bool window_line, int window_hp, bool window_right, int window_w,
                        int native_width, int window_period, int base_a, int base_b, int base_window, int plane_w,
-                       int plane_h);
+                       int plane_h, const std::vector<OverlayRow>& overlay_rows) const;
     // The same without Smooth Water's additions (faster), while they are not in use.
     void render_pixels_plain(int line, uint32_t* out, int width, int left, int scale, LineLayers* layers, uint32_t backdrop,
                        const uint8_t* sprite_pixel, const bool* sprite_priority, const bool* sprite_on_b, int sub_a,
                        int sub_b, int hs_a, int hs_b, bool window_line, int window_hp, bool window_right, int window_w,
                        int native_width, int window_period, int base_a, int base_b, int base_window, int plane_w,
-                       int plane_h);
+                       int plane_h) const;
 
     Bus& bus;
     uint32_t address = 0;

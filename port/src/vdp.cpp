@@ -17,6 +17,24 @@ extern "C" {
 #include "m68k.h"
 }
 
+// The planes' pixels as render_pixels fetches them: the palette index (0 = transparent) and
+// priority; for plane A also whether it is a strip fill drawn in front of everything.
+struct PlanePixel { uint8_t index; bool priority; bool front; };
+
+// Of the plane positions lo to hi, the span [from, to) a strip rule isn't asked about (`asked`:
+// there is a rule; `inside`: it is asked inside the original columns too), so they can be
+// fetched by rows.
+static void unasked_span(bool asked, bool inside, int native_width, int lo, int hi, int& from, int& to)
+{
+    from = lo, to = hi + 1;
+    if (asked) {
+        if (inside)
+            from = to = lo;
+        else
+            from = std::clamp(0, lo, hi + 1), to = std::clamp(native_width, from, hi + 1);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Ports
 // ---------------------------------------------------------------------------
@@ -260,6 +278,45 @@ int Vdp::entry_pixel(uint16_t entry, int x, int y, bool& priority) const
     return pixel ? ((entry >> 9) & 0x30) | pixel : 0;
 }
 
+// n plane pixels along a row: plane coordinates (x, y) to (x + n - 1, y), wrapping round the
+// plane, as plane_pixel gives them (its index and priority; `front` false), each name table
+// entry read once for the pixels of its cell. With `entries`, each pixel's entry too.
+void Vdp::fetch_row(int base, int x, int y, int width_cells, int height_cells, PlanePixel* out, int n,
+                    uint16_t* entries) const
+{
+    y &= height_cells * 8 - 1;
+    const int row_at = base + (y >> 3) * width_cells * 2, fy = y & 7, x_mask = width_cells * 8 - 1;
+    for (int i = 0; i < n;) {
+        const int px = x & x_mask, fx = px & 7;
+        const int entry_at = (row_at + (px >> 3) * 2) & 0xFFFF;
+        const uint16_t entry = vram[entry_at] << 8 | vram[entry_at | 1];
+        const bool priority = entry & 0x8000;
+        const uint8_t palette = (entry >> 9) & 0x30;
+        const uint8_t* const pairs = &vram[(entry & 0x7FF) * 32 + ((entry & 0x1000) ? 7 - fy : fy) * 4];
+        const int run = std::min(8 - fx, n - i);
+        // The tile row's 8 pixels at once, byte c = column c (as shown: flipped when the entry
+        // says), then 0 where transparent, palette | pixel elsewhere.
+        const uint64_t spread = (uint64_t)pairs[0] | (uint64_t)pairs[1] << 16 | (uint64_t)pairs[2] << 32
+                                | (uint64_t)pairs[3] << 48;
+        uint64_t row = (spread >> 4 & 0x000F000F000F000Full) | (spread & 0x000F000F000F000Full) << 8;
+        if (entry & 0x0800) {                       // (byte c to byte 7 - c)
+            row = (row & 0x00000000FFFFFFFFull) << 32 | row >> 32;
+            row = (row & 0x0000FFFF0000FFFFull) << 16 | (row >> 16 & 0x0000FFFF0000FFFFull);
+            row = (row & 0x00FF00FF00FF00FFull) << 8 | (row >> 8 & 0x00FF00FF00FF00FFull);
+        }
+        const uint64_t opaque = (row + 0x7F7F7F7F7F7F7F7Full) >> 7 & 0x0101010101010101ull;   // (pixels are 0-15)
+        row |= opaque * palette;
+        row >>= fx * 8;
+        for (int k = 0; k < run; k++, row >>= 8) {
+            out[i + k] = {(uint8_t)row, priority, false};
+            if (entries)
+                entries[i + k] = entry;
+        }
+        i += run;
+        x += run;
+    }
+}
+
 // A plane A pixel remapped by extend_plane_a: from strip_cells where they cover it.
 int Vdp::strip_pixel(int base, int x, int y, int width_cells, int height_cells, bool& priority,
                      uint16_t* entry_out) const
@@ -343,6 +400,50 @@ void Vdp::line_scroll(int line, int& hs_a, int& hs_b) const
         hs_a = on(a1, a0);
         hs_b = on(b1, b0);
     }
+}
+
+bool Vdp::scroll_shifts(int line, int scale, bool layered, int sub_scale, int& sub_a, int& sub_b) const
+{
+    sub_a = sub_b = 0;
+    if (!(reg[1] & 0x40) || !smooth_scroll)         // (render_line: display off, nothing asked)
+        return false;
+    if (!layered && !(scale > 1 || scroll_at_scale_1))
+        return false;
+    int hs_a, hs_b;
+    line_scroll(line, hs_a, hs_b);
+    smooth_scroll(line, hs_a, hs_b, layered ? sub_scale : scale, sub_a, sub_b);
+    return true;
+}
+
+void Vdp::copy_render_settings(const Vdp& from)
+{
+    recolor_tile = from.recolor_tile, recolor_tiles = from.recolor_tiles, recolor_values = from.recolor_values;
+    recolor_min_area = from.recolor_min_area, recolor_link_values = from.recolor_link_values;
+    recolor_mask = from.recolor_mask;
+    extend_plane_a = from.extend_plane_a, extend_plane_a_inside = from.extend_plane_a_inside;
+    extend_plane_b = from.extend_plane_b, extend_plane_b_inside = from.extend_plane_b_inside;
+    strip_b_priority_right = from.strip_b_priority_right;
+    strip_fill_in_front = from.strip_fill_in_front, strip_fill_in_front_left = from.strip_fill_in_front_left;
+    strip_cells = from.strip_cells;
+    strip_cells_x = from.strip_cells_x, strip_cells_y = from.strip_cells_y, strip_cells_w = from.strip_cells_w;
+    clean_black_edges = from.clean_black_edges;
+    std::memcpy(edge_palette, from.edge_palette, sizeof(edge_palette));
+    sprite_limit = from.sprite_limit;
+    palette = from.palette;
+    edge_tiles = from.edge_tiles;
+    water_tiles = from.water_tiles;
+    overlays = from.overlays;
+    hidden_sprites = from.hidden_sprites;
+    plane_b_rgb = from.plane_b_rgb, plane_b_rgb_w = from.plane_b_rgb_w, plane_b_rgb_h = from.plane_b_rgb_h;
+    plane_b_hs_add = from.plane_b_hs_add;
+    tile_rgba_index = from.tile_rgba_index;
+    tile_rgba = from.tile_rgba;
+    smooth_scroll = from.smooth_scroll;
+    sprite_moves_with_b = from.sprite_moves_with_b;
+    sub_sprites_b = from.sub_sprites_b;
+    sprite_offset = from.sprite_offset;
+    sprite_layer_shift = from.sprite_layer_shift;
+    scroll_at_scale_1 = from.scroll_at_scale_1;
 }
 
 // The game hides the sprites behind the HUD with a pair on lines 192-223: sprite #0 left of
@@ -456,6 +557,8 @@ void Vdp::build_recolor_mask(int base_sprites, int max_sprites)
             recolor_mask[canvas[at]] = 1;
 }
 
+constexpr int kSpan = Vdp::kMaxWidth + 8;
+
 void Vdp::render_line(int line, uint32_t* out, int width, int left, int scale, LineLayers* layers)
 {
     uint32_t backdrop = color(reg[7]);
@@ -543,7 +646,7 @@ void Vdp::render_line(int line, uint32_t* out, int width, int left, int scale, L
     std::memset(sprite_priority, 0, out_width);
     std::memset(sprite_on_b, 0, out_width);
     // Overlays (drawn by render_pixels) replace the sprites they hide.
-    overlay_rows.clear();
+    std::vector<OverlayRow> overlay_rows;           // (allocates only on lines with overlays)
     const bool hiding = !overlays.empty() && !column_vscroll && !window_line;
     if (hiding)
         for (const Overlay& o : overlays) {
@@ -557,7 +660,7 @@ void Vdp::render_line(int line, uint32_t* out, int width, int left, int scale, L
     int link = 0, on_line = 0;
     bool nonzero_x_seen = false;                    // for sprite masking
     const int max_sprites = h40 ? 80 : 64, max_per_line = sprite_limit ? (h40 ? 20 : 16) : max_sprites;
-    if (line == 0 && recolor_tile >= 0)
+    if (line == 0 && recolor_tile >= 0 && !recolor_mask_given)
         build_recolor_mask(base_sprites, max_sprites);
     for (int n = 0; n < max_sprites; n++) {
         const uint8_t* s = &vram[(base_sprites + link * 8) & 0xFFFF];
@@ -629,7 +732,7 @@ void Vdp::render_line(int line, uint32_t* out, int width, int left, int scale, L
     if (!column_vscroll) {
         render_pixels(line, out, width, left, scale, layers, backdrop, sprite_pixel, sprite_priority, sprite_on_b,
                       sub_a, sub_b, hs_a, hs_b, window_line, window_hp, window_right, window_w, native_width,
-                      window_period, base_a, base_b, base_window, plane_w, plane_h);
+                      window_period, base_a, base_b, base_window, plane_w, plane_h, overlay_rows);
         return;
     }
 
@@ -701,7 +804,7 @@ void Vdp::render_line(int line, uint32_t* out, int width, int left, int scale, L
     }
 }
 
-uint32_t Vdp::overlay_at(int ox, int scale, bool& priority) const
+uint32_t Vdp::overlay_at(const std::vector<OverlayRow>& overlay_rows, int ox, int scale, bool& priority)
 {
     for (const OverlayRow& r : overlay_rows) {
         const int rel = ox - r.start;
@@ -726,7 +829,8 @@ void Vdp::render_pixels(int line, uint32_t* out, int width, int left, int scale,
                         uint32_t backdrop, const uint8_t* sprite_pixel, const bool* sprite_priority,
                         const bool* sprite_on_b, int sub_a, int sub_b, int hs_a, int hs_b, bool window_line,
                         int window_hp, bool window_right, int window_w, int native_width, int window_period,
-                        int base_a, int base_b, int base_window, int plane_w, int plane_h)
+                        int base_a, int base_b, int base_window, int plane_w, int plane_h,
+                        const std::vector<OverlayRow>& overlay_rows) const
 {
     auto floor_div = [](int v, int d) { return v >= 0 ? v / d : -((-v + d - 1) / d); };
     if (water_tiles.empty() && overlay_rows.empty() && !plane_b_rgb && tile_rgba_index.empty()) {
@@ -747,10 +851,7 @@ void Vdp::render_pixels(int line, uint32_t* out, int width, int left, int scale,
     int extra_colors = 80;
     const bool b_rgb = plane_b_rgb && plane_b_rgb_w == plane_w * 8 && plane_b_rgb_h == plane_h * 8;
 
-    // Plane pixels: the palette index (0 = transparent) and priority; for plane A also
-    // whether it is a strip fill drawn in front of everything.
-    struct Pixel { uint8_t index; bool priority; bool front; };
-    constexpr int kSpan = kMaxWidth + 8;
+    using Pixel = PlanePixel;
     Pixel window_px[kSpan], a_px[kSpan], b_px[kSpan];
     bool window_used[kSpan];
 
@@ -786,21 +887,33 @@ void Vdp::render_pixels(int line, uint32_t* out, int width, int left, int scale,
     // kPicture: a pixel of a tile drawn from tile_rgba (its colour and opacity in a_picture).
     enum : uint8_t { kDry, kWater, kBehind, kKind = 3, kHasBehind = 4, kPicture = 8 };
     const bool pictures = tile_rgba_index.size() == 2048 && !window_line;
-    static uint32_t a_picture[kSpan];
-    static uint8_t water[kSpan];                    // static: off the stack (lines are drawn one at a time)
+    uint32_t a_picture[kSpan];
+    uint8_t water[kSpan];
     int water_lo = a_count, water_hi = -1;          // the span of this line's water pixels
+    uint16_t entries[kSpan];
     auto fetch_a = [&](int ln, int hs, Pixel* row, uint8_t* row_water, int from, int to) {
         bool any = false;
+        int f_from, f_to;                           // (positions xa) fetched by rows
+        unasked_span((bool)extend_plane_a, extend_plane_a_inside, native_width, a_first + from, a_first + to - 1,
+                     f_from, f_to);
+        fetch_row(base_a, f_from - hs, ln + vs_a, plane_w, plane_h, &row[f_from - a_first], f_to - f_from,
+                  &entries[f_from - a_first]);
         for (int i = from; i < to; i++) {
             const int xa = a_first + i;
             Pixel& p = row[i];
             bool pri = false;
             uint16_t entry = 0;
             int px = xa - hs, py = ln + vs_a;
-            const bool remapped = (extend_plane_a_inside || xa < 0 || xa >= native_width) && extend_plane_a
-                                  && extend_plane_a(xa, ln, px, py);
-            int a = remapped ? strip_pixel(base_a, px, py, plane_w, plane_h, pri, &entry)
+            bool remapped = false;
+            int a;
+            if (xa >= f_from && xa < f_to) {
+                a = p.index, pri = p.priority, entry = entries[i];
+            } else {
+                remapped = (extend_plane_a_inside || xa < 0 || xa >= native_width) && extend_plane_a
+                           && extend_plane_a(xa, ln, px, py);
+                a = remapped ? strip_pixel(base_a, px, py, plane_w, plane_h, pri, &entry)
                              : plane_pixel(base_a, px, py, plane_w, plane_h, pri, &entry);
+            }
             const uint32_t mask = water_on ? water_tiles[entry & 0x7FF] : 0;
             row_water[i] = !mask ? kDry
                          : !(a & 15) || (mask >> (a & 15) & 1) ? kWater
@@ -835,12 +948,12 @@ void Vdp::render_pixels(int line, uint32_t* out, int width, int left, int scale,
     // weighted 1-2-1, and, where the tile paints what lies behind the water (kBehind
     // pixels), the average of those around it as the colour beneath. The lines above and
     // below are fetched with their own scroll.
-    static uint32_t water_rgb[kSpan], behind_rgb[kSpan];
-    static uint8_t water_alpha[kSpan];
-    static bool has_behind[kSpan];
+    uint32_t water_rgb[kSpan], behind_rgb[kSpan];
+    uint8_t water_alpha[kSpan];
+    bool has_behind[kSpan];
     if (any_water) {
-        static Pixel above[kSpan], below[kSpan];
-        static uint8_t above_water[kSpan], below_water[kSpan];
+        Pixel above[kSpan], below[kSpan];
+        uint8_t above_water[kSpan], below_water[kSpan];
         int hs_up, hs_down, hs_b_unused;
         line_scroll(line > 0 ? line - 1 : line, hs_up, hs_b_unused);
         line_scroll(line < kScreenHeight - 1 ? line + 1 : line, hs_down, hs_b_unused);
@@ -893,15 +1006,23 @@ void Vdp::render_pixels(int line, uint32_t* out, int width, int left, int scale,
         return 0xFF000000u | channel(16) | channel(8) | channel(0);
     };
 
-    // Plane B, by its position xb.
+    // Plane B, by its position xb (those no strip rule is asked about fetched by rows).
     const int b_lo = floor_div(-sub_b, scale) - left, b_hi = floor_div(out_width - 1 - sub_b, scale) - left;
+    int b_from, b_to;
+    unasked_span((bool)extend_plane_b, extend_plane_b_inside, native_width, b_lo, b_hi, b_from, b_to);
+    fetch_row(base_b, b_from - hs_b, line + vs_b, plane_w, plane_h, &b_px[b_from - b_lo], b_to - b_from);
     for (int xb = b_lo; xb <= b_hi; xb++) {
         Pixel& p = b_px[xb - b_lo];
         bool pri = false;
         int bx = xb - hs_b, by = line + vs_b;
-        const bool b_remapped = (extend_plane_b_inside || xb < 0 || xb >= native_width) && extend_plane_b
-                                && extend_plane_b(xb, line, bx, by);
-        p.index = (uint8_t)plane_pixel(base_b, bx, by, plane_w, plane_h, pri);
+        bool b_remapped = false;
+        if (xb >= b_from && xb < b_to) {
+            pri = p.priority;
+        } else {
+            b_remapped = (extend_plane_b_inside || xb < 0 || xb >= native_width) && extend_plane_b
+                         && extend_plane_b(xb, line, bx, by);
+            p.index = (uint8_t)plane_pixel(base_b, bx, by, plane_w, plane_h, pri);
+        }
         if (b_rgb && p.index && extra_colors < 256)
             if (const uint32_t c = plane_b_rgb[(by & (plane_h * 8 - 1)) * plane_b_rgb_w + (bx & (plane_w * 8 - 1))]) {
                 colors[extra_colors] = c;
@@ -992,7 +1113,7 @@ void Vdp::render_pixels(int line, uint32_t* out, int width, int left, int scale,
             // Neighbouring output pixels (with smooth scrolling, several per game pixel) mostly
             // have the same inputs: reuse the last result then.
             bool over_priority = false;
-            const uint32_t over = !overlay_rows.empty() && !s ? overlay_at(ox, scale, over_priority) : 0;
+            const uint32_t over = !overlay_rows.empty() && !s ? overlay_at(overlay_rows, ox, scale, over_priority) : 0;
             const uint64_t key = (uint64_t)over << 32 | (uint32_t)a_at << 16 | (uint32_t)(s << 1 | pri_s) << 8
                                  | (uint32_t)(b << 1 | pri_b);
             if (key == memo_key && &pb == memo_pb) {
@@ -1029,7 +1150,7 @@ void Vdp::render_pixels(int line, uint32_t* out, int width, int left, int scale,
         const bool pri_s = s && sprite_priority[ox];
         // An overlay, behind the other sprites: its colour here (alpha in the top byte).
         bool over_priority = false;
-        const uint32_t over = !overlay_rows.empty() && !s ? overlay_at(ox, scale, over_priority) : 0;
+        const uint32_t over = !overlay_rows.empty() && !s ? overlay_at(overlay_rows, ox, scale, over_priority) : 0;
         if (layers) {
             if (b) layers->layer[pri_b ? LineLayers::BHigh : LineLayers::BLow][ox] = colors[b];
             if (a) layers->layer[pri_a ? LineLayers::AHigh : LineLayers::ALow][ox] = colors[a];
@@ -1060,7 +1181,7 @@ void Vdp::render_pixels_plain(int line, uint32_t* out, int width, int left, int 
                         uint32_t backdrop, const uint8_t* sprite_pixel, const bool* sprite_priority,
                         const bool* sprite_on_b, int sub_a, int sub_b, int hs_a, int hs_b, bool window_line,
                         int window_hp, bool window_right, int window_w, int native_width, int window_period,
-                        int base_a, int base_b, int base_window, int plane_w, int plane_h)
+                        int base_a, int base_b, int base_window, int plane_w, int plane_h) const
 {
     auto floor_div = [](int v, int d) { return v >= 0 ? v / d : -((-v + d - 1) / d); };
     const int out_width = width * scale;
@@ -1071,10 +1192,7 @@ void Vdp::render_pixels_plain(int line, uint32_t* out, int width, int left, int 
     for (int i = 0; i < 16; i++)                    // co-op: Player 2's recoloured pixels
         colors[64 + i] = swap_red_blue(colors[i]);
 
-    // Plane pixels: the palette index (0 = transparent) and priority; for plane A also
-    // whether it is a strip fill drawn in front of everything.
-    struct Pixel { uint8_t index; bool priority; bool front; };
-    constexpr int kSpan = kMaxWidth + 8;
+    using Pixel = PlanePixel;
     Pixel window_px[kSpan], a_px[kSpan], b_px[kSpan];
     bool window_used[kSpan];
 
@@ -1099,10 +1217,26 @@ void Vdp::render_pixels_plain(int line, uint32_t* out, int width, int left, int 
         p.front = false;
     }
 
-    // Plane A, by its position xa.
+    // Plane A, by its position xa. The pixels no strip rule is asked about (with none, all of
+    // them; otherwise those inside the original columns, unless the rule wants those too) are
+    // fetched a cell at a time.
     const int vs_a = vsram[0], vs_b = vsram[1];
     const int a_lo = floor_div(-sub_a, scale) - left, a_hi = floor_div(out_width - 1 - sub_a, scale) - left;
+    int a_from, a_to;
+    unasked_span((bool)extend_plane_a, extend_plane_a_inside, native_width, a_lo, a_hi, a_from, a_to);
+    fetch_row(base_a, a_from - hs_a, line + vs_a, plane_w, plane_h, &a_px[a_from - a_lo], a_to - a_from);
+    if (clean_black_edges)
+        for (int xa = a_from; xa < a_to; xa++) {
+            Pixel& p = a_px[xa - a_lo];
+            const int a = p.index;
+            if (a && (cram[a] & 0xEEE) == 0 && (edge_palette[a] & 0xEEE) == 0)
+                p.index = (uint8_t)clean_black_edge(a, base_a, xa - hs_a, line + vs_a, plane_w, plane_h);
+        }
     for (int xa = a_lo; xa <= a_hi; xa++) {
+        if (xa == a_from && a_to > a_from)
+            xa = a_to;                              // (fetched above)
+        if (xa > a_hi)
+            break;
         Pixel& p = a_px[xa - a_lo];
         bool pri = false;
         int px = xa - hs_a, py = line + vs_a;
@@ -1117,9 +1251,16 @@ void Vdp::render_pixels_plain(int line, uint32_t* out, int width, int left, int 
         p.front = remapped && (strip_fill_in_front || (strip_fill_in_front_left && xa < 0)) && a;
     }
 
-    // Plane B, by its position xb.
+    // Plane B, by its position xb (likewise).
     const int b_lo = floor_div(-sub_b, scale) - left, b_hi = floor_div(out_width - 1 - sub_b, scale) - left;
+    int b_from, b_to;
+    unasked_span((bool)extend_plane_b, extend_plane_b_inside, native_width, b_lo, b_hi, b_from, b_to);
+    fetch_row(base_b, b_from - hs_b, line + vs_b, plane_w, plane_h, &b_px[b_from - b_lo], b_to - b_from);
     for (int xb = b_lo; xb <= b_hi; xb++) {
+        if (xb == b_from && b_to > b_from)
+            xb = b_to;
+        if (xb > b_hi)
+            break;
         Pixel& p = b_px[xb - b_lo];
         bool pri = false;
         int bx = xb - hs_b, by = line + vs_b;
