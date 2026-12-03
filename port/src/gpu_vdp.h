@@ -53,11 +53,17 @@ int animation_scale();
 // build's on this device, or a guess before any).
 double elapsed();
 double expected();
+// The most of the build that can be done yet, 0-1 (by the programs done, when there are many).
+double most_done();
+// False while expected() is no more than a guess: the first program, about half of a Shield's
+// build, is taking longer than the last build's time allows for.
+bool expected_known();
 // True on an NVIDIA Shield (Android TV), whose driver takes long over the build: the game
 // waits for it there, drawing nothing but its progress (main.cpp).
 bool on_nvidia_shield();
-// At exit: a build still running is left to the process's end.
-void abandon();
+// At exit: true if a build is still running on a thread of this process, which is left to the
+// process's end: then nothing of OpenGL may be torn down.
+bool abandon();
 }  // namespace gpu_shader
 
 class GpuVdp {

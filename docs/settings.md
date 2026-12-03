@@ -27,6 +27,21 @@ F1, or the Back (View) button on a controller, shows or hides a menu bar over th
 
 On a controller, the View button opens and closes the menu when you let go of it, so that it can also be held for Save (LB) and Load (RB); the menu then stays as it was.
 
+**Save Slots**
+: On by default. Start at the title screen then opens a screen with New Game, Load Game and No Save, and the port saves your progress by itself in one of three slots. Down and up move, C or Start chooses, and B goes back. Off (as in the Vanilla setting), Start goes to the game's own options screen and nothing is saved. These slots are separate from the five of Save and Load above.
+: **New Game** asks which slot to use (and, for one that holds a game, whether you are sure: it is replaced only when the new game's first stage starts), then goes on to the game's options screen. **Load Game** goes straight to the stage the slot holds; it is greyed out while there is nothing to load. **No Save** goes to the options screen, and that game isn't saved.
+: A game is saved at the start of every stage: the stage, difficulty, controls, score, power, items, tries, continues and library gems as they were there, so loading always resumes at the stage's start. Losing a try or the whole game saves nothing, so after a game over the slot still holds the last stage you reached. Each slot shows its level, stage, difficulty, the date and time, and a picture from the stage. In co-op, Player 2 rejoins with Start after loading.
+: A Hardcore game's save is deleted as soon as its one try is lost. Boss Rush games are never saved: a slot chosen for one keeps what it held. Going to a stage from the Debug menu stops the saving for the rest of that game, and so does loading a save state made in a different one. The saves (`slotN.save`) are kept in a `saves` folder beside the settings file and belong to the ROM they were made with; one that is damaged, from another ROM or from a newer version of the port says so, can't be loaded and is left alone unless you start a new game there.
+
+**Controls...**
+: A window for choosing the keys and controller buttons. Select one (with the mouse, a controller or the keyboard) and press the key or button it should be; Escape or the View button cancels, and so does waiting ten seconds. Delete, or Y on a controller, clears the one selected. When the key or button was already another's, the two swap (or the other is left with nothing set, and the window says so).
+: **Player 1** and **Player 2** hold the D-pad, A, B, C, Start and co-op's bubble. Player 2's are for two-player co-op: the keyboard's second layout, and the controller Player 2 plays on (joining is Player 2's Start). Every other controller uses Player 1's. The left stick always moves as the D-pad does. The triggers and the right stick can be chosen as buttons too. **Shortcuts** holds the menu (an extra key or button), fast forward, Save and Load.
+: F1 and the View button (Back on Android) always open the menu and can't be given another use, so the menu can always be reached; View + LB and View + RB always save and load, and the other F-key shortcuts stay as they are. Moving in the menu itself isn't changed, and neither is an Android TV remote. **Reset All to Defaults** puts every key and button back.
+: **Touch** (while the on-screen controls are in use): the on-screen controls' size and opacity, and how far the D-pad and A, B and C are moved in from the sides and up from the bottom. They show behind the window as you change them.
+
+**Volume**
+: Master, Music (the game's music and an MD+ soundtrack) and Sound Effects (the game's effects and stage 4's thunder), each from 0 to 100%. At 100% the sound is exactly the game's own.
+
 **Get the Update** (only when there is one)
 : Opens the project's releases page on GitHub in your browser. It appears when the update check has found a release newer than the one you are running, which a message at the top of the screen also announces at start-up.
 
@@ -39,13 +54,13 @@ On a controller, the View button opens and closes the menu when you let go of it
 ## Quick Settings
 
 **Enhanced** (F2)
-: Widescreen and every graphics enhancement at its default: Smooth Swinging, Smooth Scrolling, Clean Rock Edges, Smooth Fades, Smooth Water, Smooth Glass, Remove Sprite Limit, Smooth Animation and Weather - Stage 4 on; Upscaler, Scanlines and the CRT shader off; Clear FM and Clean PSG on, Model 1 Low-Pass off. This is the setting on first launch.
+: Widescreen and every graphics enhancement at its default: Smooth Swinging, Smooth Scrolling, Clean Rock Edges, Smooth Fades, Smooth Water, Smooth Glass, Remove Sprite Limit, Smooth Animation, Weather - Stage 4 and Save Slots on; Upscaler, Scanlines and the CRT shader off; Clear FM and Clean PSG on, Model 1 Low-Pass off. This is the setting on first launch.
 
 **Vanilla** (F3)
-: The original game: 4:3, with all of those enhancements, the Upscaler, Scanlines, the CRT shader and the sound enhancements (Clear FM, Clean PSG, Model 1 Low-Pass) off.
+: The original game: 4:3, with all of those enhancements, the Upscaler, Scanlines, the CRT shader and the sound enhancements (Clear FM, Clean PSG, Model 1 Low-Pass) and Save Slots off.
 
 **Custom** (F4)
-: Your own choices for those settings, as they were before you last picked Enhanced or Vanilla. Changing any of them yourself switches to Custom. Quick Settings leaves the other Video settings, Gameplay, MD+ Soundtrack and the cheats alone.
+: Your own choices for those settings, as they were before you last picked Enhanced or Vanilla. Changing any of them yourself switches to Custom. Quick Settings leaves the other Video settings, Gameplay, MD+ Soundtrack, the controls, the volume and the cheats alone.
 
 ## Video
 
@@ -191,20 +206,28 @@ The sound enhancements change only what you hear; the game runs the same with th
 : Starts a new game at the chosen stage straight away, from anywhere (title, attract demo or mid-game), with fresh lives, continues and score; the current stage is ticked. See [Stages](stages.md).
 
 **Open Settings Folder**
-: Opens the folder that holds `settings.ini` (and the save states, in `states`) in the file manager.
+: Opens the folder that holds `settings.ini` (and the save states, in `states`, and the save slots, in `saves`) in the file manager.
+
+**Copy System Info**
+: Copies the port's version, your system, processor, graphics card, display and controllers, and your settings to the clipboard, to paste into a bug report. Also saved as `system-info.txt` in the settings folder. It holds no names or folder paths (apart from the texture pack's own folder name).
+
+**Copy Crash Report**
+: Copies the report of the last crash to the clipboard, to paste into a bug report; greyed out if there is none. After a crash, the next start says so at the top of the screen. The report (`last-crash.txt` in the settings folder) holds where the program crashed, the same information as Copy System Info, and the end of the log. Nothing is ever sent anywhere by itself.
 
 **Show Coordinates**
 : Shows the stage (and the game's own index for it, `$FFFF42`), Mickey's position in the level and the camera's in the top right, below the FPS counter when that is on; outside a stage, the `GameState`. Useful when reporting where something happened. `--show-coordinates` shows it for one run.
 
 ## Saved settings
 
-Widescreen, Fullscreen, Easy Bounce Attack, the graphics enhancements, V-Sync, Frame Rate, High Refresh Interpolation, MD+ Soundtrack, Clear FM, Clean PSG, Model 1 Low-Pass, Show FPS, Show Coordinates, the Upscaler (and cleanEdge's Line Width), Scanlines, the CRT shader and its settings, Texture Packs (on or off, and the pack chosen), Quick Settings (and Custom's choices), and the cheats are remembered between runs, one `key = value` line each in `settings.ini`. Delete the file to go back to the defaults.
+Widescreen, Fullscreen, Easy Bounce Attack, the graphics enhancements, V-Sync, Frame Rate, High Refresh Interpolation, MD+ Soundtrack, Clear FM, Clean PSG, Model 1 Low-Pass, the volume, the controls (a `key_` or `pad_` line for each one that isn't the default, and the `touch_` lines), Show FPS, Show Coordinates, the Upscaler (and cleanEdge's Line Width), Scanlines, the CRT shader and its settings, Texture Packs (on or off, and the pack chosen), Quick Settings (and Custom's choices), and the cheats are remembered between runs, one `key = value` line each in `settings.ini`. Delete the file to go back to the defaults.
 
 | Platform | Settings file |
 |----------|---------------|
 | Windows  | `%APPDATA%\CastleOfIllusion\Port\settings.ini` |
 | Linux and Steam Deck | `~/.local/share/CastleOfIllusion/Port/settings.ini` |
 | Android  | inside the app's storage |
+
+The same folder holds `log.txt`, the port's messages from the current run (the run before's are in `log-previous.txt`). Your home folder is written as `~` there, so the logs don't show your user name.
 
 ## Command-line options
 
@@ -222,12 +245,15 @@ These apply to one run only and don't change the saved settings.
 | `--frame-rate N` | Frame Rate 60, 120 or 240 |
 | `--mdplus`, `--no-mdplus` | MD+ soundtrack on or off |
 | `--clear-fm`, `--no-clear-fm`, `--clean-psg`, `--no-clean-psg`, `--model1-low-pass` | That sound enhancement on or off |
+| `--master-volume N`, `--music-volume N`, `--effects-volume N` | That volume at N% |
 | `--cheat NAME` | A cheat: invincibility, infinite-power, infinite-tries, infinite-items, infinite-continues, full-power, walk-faster, moon-jump, midair-jump (repeat for more) |
 | `--crt` | CRT shader on |
 | `--art-pack DIR`, `--no-art-pack` | Draw with the texture pack in DIR, or with none |
 | `--scanlines N` | Scanlines at N% |
 | `--hqx N` | Upscaler: 2-4 for HQ2x-HQ4x, 5 for cleanEdge |
 | `--clean-edge-width W` | cleanEdge's Line Width |
+| `--save-slots`, `--no-save-slots` | Save Slots on or off (off by itself with `--stage`) |
+| `--saves DIR` | Keep the save slots in DIR |
 | `--stage N` | Start the first level at stage N ([Stages](stages.md)) |
 | `--show-state` | The current `GameState` in the window title |
 | `--no-native` | Run the game's code on the interpreter instead of the translator ([Native code](native.md)) |

@@ -9,14 +9,15 @@
 
 #include "display.h"
 
-// The game's buttons from one controller, and from one of the keyboard's two layouts
-// (0: arrows, Z/X/C, Enter; 1: W/A/S/D, F/G/H, Tab).
-uint8_t read_pad(SDL_Gamepad* pad);
+// The game's buttons from one controller (by a player's bindings, bindings.h: 0 or 1), and from
+// one of the keyboard's two layouts (0: arrows, Z/X/C, Enter; 1: W/A/S/D, F/G/H, Tab; unless
+// rebound).
+uint8_t read_pad(SDL_Gamepad* pad, int player);
 uint8_t read_keys(int layout);
-// Co-op's bubble button (not one of the game's): Y on a controller, Right Shift with the
-// first keyboard layout (Left Shift too while Player 2 isn't on the second), Left Shift with
-// the second.
-bool read_pad_bubble(SDL_Gamepad* pad);
+// Co-op's bubble button (not one of the game's): unless rebound, Y on a controller, Right Shift
+// with the first keyboard layout (Left Shift too while Player 2 isn't on the second), Left
+// Shift with the second.
+bool read_pad_bubble(SDL_Gamepad* pad, int player);
 bool read_keys_bubble(int layout);
 
 struct CoopInput {

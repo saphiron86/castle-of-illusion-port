@@ -96,6 +96,10 @@ Sound data command `$FD` (`z80_Cmd_FD`) is a conditional jump: unless `$1C08` is
 
 The 68000 uses this through `SetSoundLoopRelease` (`$002412`): it writes 0 just before requesting sound `$B3`, so the sound keeps looping, and 1 when an object flag is set, which lets it play out. The code at `$00D920` also writes 1.
 
+### Music and effects apart (Game > Volume)
+
+Music and effects share the chips' channels: the game's effects play on FM channel 3 and PSG channel 3, on the music's own. But at any moment a channel is played by one or the other, and the driver keeps a separate track for each: its effect tracks are at Z80 `$1E20` (8 of `$30` bytes: two for the `$C7`-`$CF` effects, then FM 3-6 and PSG 1-3). Bit 7 of a track's first byte is set while it plays, and the second byte is its channel. So the port mixes each channel at the volume of whichever is playing on it (`Sound::update_owners` in `sound.cpp`; PSG 3's noise goes with it). An FM channel stays the effect's until the music keys a note on there, so a fading note keeps its volume. The driver runs as it always does, and with everything at 100% the samples are mixed exactly as without it. The other ways effects and music affect each other are the game's: an effect still takes its channel from the music while it plays.
+
 ## Other Z80 bus requests
 
 Most `Z80_BusReq` writes in the game (over 70) are not mailbox traffic. VInt and the VDP helpers request the bus around DMA transfers and release it afterwards, which keeps the Z80 off the bus during DMA on the real console. In the port these requests only need to be accepted; the emulated Z80 can keep running.

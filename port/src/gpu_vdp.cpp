@@ -1916,7 +1916,8 @@ void warm_up(GLuint program)
 }
 
 // With `warm`, also draws in each set-up once (warm_up: on the building thread).
-void build_program(Build& b, bool binary, bool warm)
+// `built`: counted up as each program is done.
+void build_program(Build& b, bool binary, bool warm, std::atomic<int>* built = nullptr)
 {
     const Uint64 started = SDL_GetPerformanceCounter();
     GLuint vs = compile(GL_VERTEX_SHADER, kVertex);
@@ -1952,6 +1953,8 @@ void build_program(Build& b, bool binary, bool warm)
         }
         if (warm)
             warm_up(program);
+        if (built)
+            ++*built;
     }
     if (!std::all_of(b.program, b.program + kVariantCount, [](GLuint p) { return p != 0; })) {   // (all or none)
         for (GLuint& p : b.program) {
@@ -2062,6 +2065,8 @@ struct Job {
     WorkerContext context;
     Build build;
     bool bound = false;
+    std::atomic<int> built{0};                      // programs done (of kVariantCount)
+    double first = 0, last = 0;                     // when the first and the last were (expected's)
     std::atomic<bool> done{false};
     std::thread thread;
 };
@@ -2153,7 +2158,7 @@ bool start_job()
     job->thread = std::thread([job, binary] {
         job->bound = job->context.bind();
         if (job->bound) {
-            build_program(job->build, binary, true);
+            build_program(job->build, binary, true, &job->built);
             job->context.unbind();
         }
         job->done = true;
@@ -2293,7 +2298,39 @@ double elapsed()
     return (double)(SDL_GetPerformanceCounter() - g_started) / (double)SDL_GetPerformanceFrequency();
 }
 
-double expected() { return g_expected; }
+// The last build's time, which may be of another version's, with fewer programs. With many
+// (Android's), the first is the slow one (the full program: half of a Shield's build, less on
+// an Adreno) and the others take about the same: once a few are done, the rest goes by theirs.
+double expected()
+{
+    if (!g_job || kVariantCount <= 2)
+        return g_expected;
+    Job& job = *g_job;
+    const int built = job.built;
+    const double now = elapsed();
+    if (built == 0)
+        return std::max(g_expected, now * 2);
+    if (job.first == 0)
+        job.first = job.last = now;
+    static int counted = 0;
+    if (built != counted) {
+        counted = built;
+        job.last = now;
+    }
+    if (built >= 5)
+        return job.first + (job.last - job.first) / (built - 1) * (kVariantCount - 1);
+    return g_expected > job.first * 1.2 ? g_expected : job.first * 2;
+}
+
+bool expected_known() { return !g_job || kVariantCount <= 2 || g_job->built > 0 || elapsed() * 2 < g_expected * 1.2; }
+
+double most_done()
+{
+    if (!g_job || kVariantCount <= 2)
+        return 1.0;
+    const int built = g_job->built;
+    return built ? std::min(1.0, 0.5 + 0.5 * (built + 1) / kVariantCount) : 0.5;
+}
 
 bool on_nvidia_shield()
 {
@@ -2307,11 +2344,18 @@ bool on_nvidia_shield()
 #endif
 }
 
-void abandon()
+bool abandon()
 {
-    if (g_job && g_job->thread.joinable())
-        g_job->thread.detach();                     // (the process ends; the driver's work with it)
-    g_job = nullptr;
+    if (!g_job)
+        return false;
+    const bool running = !g_job->done;
+    if (running)
+        g_job->thread.detach();
+    else                                            // (the thread has left the driver)
+        g_job->thread.join();
+    g_job = nullptr;                                // (the thread's job, left to it)
+    g_state = State::Failed;
+    return running;
 }
 
 }  // namespace gpu_shader

@@ -118,6 +118,7 @@ constexpr GLenum kPixelFormat = GL_BGRA, kSwizzleRed = GL_RED, kSwizzleBlue = GL
     X(void, glBindVertexArray, (GLuint)) \
     X(void, glDrawArrays, (GLenum, GLint, GLsizei)) \
     X(void, glReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*)) \
+    X(void, glBlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum)) \
     X(void, glGenFramebuffers, (GLsizei, GLuint*)) \
     X(void, glDeleteFramebuffers, (GLsizei, const GLuint*)) \
     X(void, glBindFramebuffer, (GLenum, GLuint)) \
@@ -1458,6 +1459,10 @@ void Display::read_rgb(int x, int y, int width, int height, std::vector<uint8_t>
     }
 }
 
+#ifndef GL_READ_FRAMEBUFFER
+#define GL_READ_FRAMEBUFFER 0x8CA8
+#define GL_DRAW_FRAMEBUFFER 0x8CA9
+#endif
 #ifndef GL_RGB8
 #define GL_RGB8 0x8051
 #endif
@@ -1479,6 +1484,22 @@ void Display::free_texture(unsigned t)
         GLuint id = t;
         glDeleteTextures(1, &id);
     }
+}
+
+void Display::draw_over(unsigned t, int texture_width, int texture_height, float left, float top, float width, float height)
+{
+    if (!t || picture_w <= 0 || picture_h <= 0)
+        return;
+    if (!over_fbo)
+        glGenFramebuffers(1, &over_fbo);
+    const int x0 = picture_x + (int)(left * picture_w + 0.5f), x1 = picture_x + (int)((left + width) * picture_w + 0.5f);
+    const int y1 = picture_y + picture_h - (int)(top * picture_h + 0.5f);
+    const int y0 = picture_y + picture_h - (int)((top + height) * picture_h + 0.5f);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, over_fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, texture_width, texture_height, x0, y1, x1, y0, GL_COLOR_BUFFER_BIT, GL_LINEAR);   // (its top row first)
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
 bool Display::read_window(std::vector<uint8_t>& rgb, int& width, int& height)

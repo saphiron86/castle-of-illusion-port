@@ -23,6 +23,8 @@ public:
     using ymfm::ym2612::ym2612;
     bool ladder = true;
     void generate_sample(output_data* out);
+    // The same chip state with each channel (FM 1-6, 6 also the DAC) at its own gain.
+    void generate_sample(double out[2], const double gain[6]);
 };
 
 class Sound : public ymfm::ymfm_interface {
@@ -58,6 +60,12 @@ public:
     bool clean_psg = false;         // Clean PSG: band-limited instead of averaged
     bool low_pass = false;          // Model 1 Low-Pass: the first console's output filter
 
+    // Game > Volume (main.cpp sets them; 1 is the full volume, with the output exactly as it
+    // is without them). The game's music and effects share the chips' channels, but at any
+    // moment a channel is played by one or the other: the driver's effect tracks in Z80 RAM
+    // say which, so each channel is mixed at its owner's gain. See docs/sound.md.
+    float music_gain = 1.0f, effects_gain = 1.0f;
+
     // Statistics for testing: how often each YM2612 timer has expired.
     unsigned timer_expirations[2] = {};
 
@@ -77,6 +85,9 @@ private:
     uint16_t bank = 0;              // 9-bit bank register: Z80 $8000-$FFFF = 68000 (bank << 15)
     bool reset_held = true;
     bool bus_requested = false;
+    void update_owners();
+    bool fm_effect[6] = {}, psg_effect[4] = {};     // the channel is an effect's (fm_effect: until music next keys it on)
+    uint8_t fm_address = 0;         // last YM2612 address written to port 0
     int32_t timer_clocks[2] = {-1, -1};   // YM2612 clocks until each timer expires; -1 = stopped
     double z80_budget = 0;          // Z80 cycles owed to the current sample
     double z80_cycles_per_sample;

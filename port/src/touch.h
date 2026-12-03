@@ -32,6 +32,14 @@ void touch_show_fast_forward(bool shown);
 // A finger holds the fast forward button (while it is shown).
 bool touch_fast_forward();
 
+// How the controls look (Game > Controls... > Touch): size and opacity in percent, and how far
+// the D-pad and the buttons are moved in from the sides and up from the bottom, in hundredths of
+// the screen's height. All as at first: {}.
+struct TouchLook {
+    int size = 100, opacity = 100, in = 0, up = 0;
+};
+void touch_set_look(const TouchLook& look);
+
 // Shows the controls on a desktop too (testing: --show-touch).
 void touch_force_shown();
 

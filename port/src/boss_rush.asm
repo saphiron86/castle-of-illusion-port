@@ -474,4 +474,5 @@ Redraw:
 
 	include	"boss_rush_results.asm"
 	include	"hardcore.asm"
+	include	"save_slots.asm"
 	include	"coop.asm"

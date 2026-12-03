@@ -2,6 +2,8 @@
 
 #include <SDL3/SDL.h>
 
+#include "bindings.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -82,9 +84,17 @@ const Entry kEntries[] = {
     entry("clear_fm", FIELD(clear_fm)),
     entry("clean_psg", FIELD(clean_psg)),
     entry("model1_low_pass", FIELD(low_pass)),
+    entry("master_volume", FIELD(master_volume)),
+    entry("music_volume", FIELD(music_volume)),
+    entry("effects_volume", FIELD(effects_volume)),
+    entry("touch_size", FIELD(touch_size)),
+    entry("touch_opacity", FIELD(touch_opacity)),
+    entry("touch_in", FIELD(touch_in)),
+    entry("touch_up", FIELD(touch_up)),
     entry("texture_packs", FIELD(texture_packs)),
     entry("texture_pack", FIELD(texture_pack)),
     entry("save_slot", FIELD(save_slot)),
+    entry("save_slots", FIELD(save_slots)),
     entry("tv_remote_help_shown", FIELD(tv_remote_help_shown)),
     entry("cheat_invincibility", FIELD(cheats.invincibility)),
     entry("cheat_infinite_power", FIELD(cheats.infinite_power)),
@@ -123,6 +133,7 @@ const Entry kEntries[] = {
     entry("custom_clean_psg", FIELD(custom.clean_psg)),
     entry("custom_model1_low_pass", FIELD(custom.low_pass)),
     entry("custom_stage4_storm", FIELD(custom.stage4_storm)),
+    entry("custom_save_slots", FIELD(custom.save_slots)),
 };
 
 std::string settings_path()
@@ -149,13 +160,14 @@ bool Look::operator==(const Look& o) const
         && clean_rock_edges == o.clean_rock_edges && smooth_fades == o.smooth_fades && smooth_water == o.smooth_water
         && smooth_glass == o.smooth_glass
         && remove_sprite_limit == o.remove_sprite_limit && smooth_animation == o.smooth_animation && hqx == o.hqx && scanlines == o.scanlines && crt == o.crt
-        && clear_fm == o.clear_fm && clean_psg == o.clean_psg && low_pass == o.low_pass && stage4_storm == o.stage4_storm;
+        && clear_fm == o.clear_fm && clean_psg == o.clean_psg && low_pass == o.low_pass && stage4_storm == o.stage4_storm
+        && save_slots == o.save_slots;
 }
 
 Look quick_look(Quick quick)
 {
     if (quick == Quick::Vanilla)
-        return {false, false, false, false, false, false, false, false, false, 1, 0, false, false, false, false, false};
+        return {false, false, false, false, false, false, false, false, false, 1, 0, false, false, false, false, false, false};
     return look_of(Settings{});                     // Enhanced: the defaults
 }
 
@@ -163,7 +175,7 @@ Look look_of(const Settings& s)
 {
     return {s.widescreen, s.smooth_swing, s.smooth_scroll, s.clean_rock_edges, s.smooth_fades, s.smooth_water, s.smooth_glass,
             s.remove_sprite_limit, s.smooth_animation, s.hqx, s.scanlines, s.crt.enabled, s.clear_fm, s.clean_psg, s.low_pass,
-            s.stage4_storm};
+            s.stage4_storm, s.save_slots};
 }
 
 void set_look(Settings& s, const Look& look)
@@ -184,6 +196,7 @@ void set_look(Settings& s, const Look& look)
     s.clean_psg = look.clean_psg;
     s.low_pass = look.low_pass;
     s.stage4_storm = look.stage4_storm;
+    s.save_slots = look.save_slots;
 }
 
 std::string settings_folder()
@@ -199,6 +212,7 @@ std::string settings_folder()
 Settings load_settings()
 {
     Settings settings;
+    bindings::g_bindings = bindings::Bindings();
     std::ifstream file(settings_path());
     std::string line;
     while (std::getline(file, line)) {
@@ -209,6 +223,7 @@ Settings load_settings()
         for (const Entry& e : kEntries)
             if (key == e.key)
                 e.set(settings, value);
+        bindings::load_line(bindings::g_bindings, key, value);
     }
     return settings;
 }
@@ -222,6 +237,16 @@ void save_settings(const Settings& settings)
         return;
     }
     file << "# Castle of Illusion port settings, written when they change in the F1 menu\n";
+    file << settings_text(settings);
+}
+
+std::string settings_text(const Settings& settings)
+{
+    std::string text;
     for (const Entry& e : kEntries)
-        file << e.key << " = " << e.get(settings) << "\n";
+        text += e.key + (" = " + std::string(e.get(settings))) + "\n";
+    bindings::save_lines(bindings::g_bindings, [&](const std::string& key, const std::string& value) {
+        text += key + " = " + value + "\n";
+    });
+    return text;
 }

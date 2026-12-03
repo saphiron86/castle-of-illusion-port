@@ -3,54 +3,32 @@
 #include <algorithm>
 #include <cmath>
 
+#include "bindings.h"
 #include "bus.h"
 #include "menu.h"
 #include "tv_remote.h"
 #include "vdp.h"
 
-uint8_t read_pad(SDL_Gamepad* pad)
+uint8_t read_pad(SDL_Gamepad* pad, int player)
 {
-    constexpr Sint16 kStickThreshold = 13000;       // about 40% of full travel
-    auto held = [pad](SDL_GamepadButton button) { return SDL_GetGamepadButton(pad, button); };
-    const Sint16 x = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
-    const Sint16 y = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-    uint8_t b = 0;
-    if (held(SDL_GAMEPAD_BUTTON_DPAD_UP) || y < -kStickThreshold) b |= BTN_UP;
-    if (held(SDL_GAMEPAD_BUTTON_DPAD_DOWN) || y > kStickThreshold) b |= BTN_DOWN;
-    if (held(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || x < -kStickThreshold) b |= BTN_LEFT;
-    if (held(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || x > kStickThreshold) b |= BTN_RIGHT;
-    if (held(SDL_GAMEPAD_BUTTON_WEST)) b |= BTN_A;      // Xbox X
-    if (held(SDL_GAMEPAD_BUTTON_SOUTH)) b |= BTN_B;     // Xbox A
-    if (held(SDL_GAMEPAD_BUTTON_EAST)) b |= BTN_C;      // Xbox B
-    if (held(SDL_GAMEPAD_BUTTON_START)) b |= BTN_START; // Xbox menu
-    return b;
+    return bindings::pad_buttons(pad, player);
 }
 
 uint8_t read_keys(int layout)
 {
     if (layout == 0 && tv_remote_active())         // an Android TV remote, held sideways
         return tv_remote_buttons();
-    static const SDL_Scancode kKeys[2][8] = {
-        {SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
-         SDL_SCANCODE_X, SDL_SCANCODE_C, SDL_SCANCODE_Z, SDL_SCANCODE_RETURN},
-        {SDL_SCANCODE_W, SDL_SCANCODE_S, SDL_SCANCODE_A, SDL_SCANCODE_D,
-         SDL_SCANCODE_G, SDL_SCANCODE_H, SDL_SCANCODE_F, SDL_SCANCODE_TAB}};
-    const bool* keys = SDL_GetKeyboardState(nullptr);
-    uint8_t b = 0;
-    for (int i = 0; i < 8; i++)                     // in Button's bit order: up, down, left, right, B, C, A, Start
-        if (keys[kKeys[layout][i]])
-            b |= (uint8_t)(1 << i);
-    return b;
+    return bindings::keyboard_buttons(layout);
 }
 
-bool read_pad_bubble(SDL_Gamepad* pad)
+bool read_pad_bubble(SDL_Gamepad* pad, int player)
 {
-    return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_NORTH);    // Xbox Y
+    return bindings::pad_held(pad, bindings::g_bindings.at(bindings::Pad, player, bindings::Bubble));
 }
 
 bool read_keys_bubble(int layout)
 {
-    return SDL_GetKeyboardState(nullptr)[layout == 0 ? SDL_SCANCODE_RSHIFT : SDL_SCANCODE_LSHIFT];
+    return bindings::key_held(bindings::g_bindings.at(bindings::Keyboard, layout, bindings::Bubble));
 }
 
 namespace {
@@ -100,33 +78,38 @@ void CoopInput::update(const std::vector<SDL_Gamepad*>& pads, bool keyboard_free
         Device device;
         uint8_t buttons;
         bool bubble;
+        bool join;                                  // Start, as Player 2 would have it (a controller's bindings)
     };
     std::vector<Read> reads;
     if (keyboard_free) {
-        // Player 1's bubble: Right Shift, or Left Shift too unless Player 2 plays on the
-        // second layout (whose bubble it is).
+        // Player 1's bubble: Right Shift (the first layout's), or Left Shift (the second's) too
+        // unless Player 2 plays on that layout (whose bubble it is).
         const bool keys2_p2 = joined && p2.kind == Device::Keys2;
-        reads.push_back({{Device::Keys1, 0}, read_keys(0),
-                         read_keys_bubble(0) || (!keys2_p2 && SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_LSHIFT])});
-        reads.push_back({{Device::Keys2, 0}, read_keys(1), read_keys_bubble(1)});
+        const uint8_t keys1 = read_keys(0), keys2 = read_keys(1);
+        reads.push_back({{Device::Keys1, 0}, keys1, read_keys_bubble(0) || (!keys2_p2 && read_keys_bubble(1)),
+                         (keys1 & BTN_START) != 0});
+        reads.push_back({{Device::Keys2, 0}, keys2, read_keys_bubble(1), (keys2 & BTN_START) != 0});
     }
-    for (SDL_Gamepad* pad : pads)
-        reads.push_back({{Device::Pad, SDL_GetGamepadID(pad)}, read_pad(pad), read_pad_bubble(pad)});
+    for (SDL_Gamepad* pad : pads) {
+        const Device device{Device::Pad, SDL_GetGamepadID(pad)};
+        const int player = joined && device == p2 ? 1 : 0;
+        reads.push_back({device, read_pad(pad, player), read_pad_bubble(pad, player), (read_pad(pad, 1) & BTN_START) != 0});
+    }
 
     // New presses, against last frame (devices are matched by kind and controller).
     static std::vector<Read> last;
-    auto pressed = [&](const Read& r) {
+    auto join_pressed = [&](const Read& r) {
         for (const Read& l : last)
             if (l.device == r.device)
-                return (uint8_t)(r.buttons & ~l.buttons);
-        return r.buttons;
+                return r.join && !l.join;
+        return r.join;
     };
 
     // Drop in: Start on a device Player 1 isn't using (the second keyboard layout, or a
     // controller or the first layout when Player 1 last used something else).
     if (!joined && can_join)
         for (const Read& r : reads)
-            if ((pressed(r) & BTN_START) && !(r.device == p1_last)) {
+            if (join_pressed(r) && !(r.device == p1_last)) {
                 joined = true;
                 p2 = r.device;
                 p2_left = Device{};
@@ -226,7 +209,8 @@ void CoopInput::update(const std::vector<SDL_Gamepad*>& pads, bool keyboard_free
     else if (!joined && can_join && (pads.size() >= 2 || (pads.size() == 1 && p1_last.kind == Device::Keys1)))
         menu_status("Player 2 press Start to join", 1.0f);
     else if (!joined && keyboard_free && p1_last.kind == Device::Pad && now < keys_hint_until)
-        menu_status("Player 2 press Enter to join", std::min(1.0f, (float)(keys_hint_until - now) / kFadeMs));
+        menu_status(("Player 2 press " + bindings::key_label(bindings::g_bindings.at(bindings::Keyboard, 0, bindings::Start))
+                     + " to join").c_str(), std::min(1.0f, (float)(keys_hint_until - now) / kFadeMs));
 }
 
 void CoopInput::request_leave(const char* notice)

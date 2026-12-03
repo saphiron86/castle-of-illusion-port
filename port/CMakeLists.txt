@@ -135,8 +135,10 @@ configure_file(${ICON_HEADER}.new ${ICON_HEADER} COPYONLY)
 # coi.exe on the desktop; on Android, libmain.so for SDL's activity to load.
 set(PORT_SOURCES
     src/main.cpp
+    src/bindings.cpp
     src/bus.cpp
     src/cheats.cpp
+    src/controls_menu.cpp
     src/interp.cpp
     src/smooth_animation.cpp
     src/mdplus.cpp
@@ -147,12 +149,14 @@ set(PORT_SOURCES
     src/menu.cpp
     src/patches.cpp
     src/rom_family.cpp
+    src/save_slots.cpp
     src/settings.cpp
     src/smooth_scroll.cpp
     src/smooth_swing.cpp
     src/storm.cpp
     src/boss_rush.cpp
     src/coop.cpp
+    src/crash_log.cpp
     src/psg.cpp
     src/sound.cpp
     src/touch.cpp
@@ -182,9 +186,12 @@ if(COI_TIMING_LOG)
 endif()
 # The version the update check compares with GitHub's newest release (keep it in step with
 # versionName in android/app/build.gradle).
-target_compile_definitions(coi PRIVATE COI_VERSION="0.7.5-beta")
+target_compile_definitions(coi PRIVATE COI_VERSION="0.8.0-beta")
 if(WIN32)
     target_link_libraries(coi PRIVATE winhttp)
+    target_link_options(coi PRIVATE $<$<CONFIG:Release>:/MAP>)      # coi.map: to read crash reports with
+else()
+    target_link_libraries(coi PRIVATE ${CMAKE_DL_LIBS})
 endif()
 if(COI_NO_INTERPRETER)
     target_link_libraries(coi PRIVATE ymfm z80 imgui ${SDL_LIBRARY})

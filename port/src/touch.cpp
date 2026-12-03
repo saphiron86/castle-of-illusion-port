@@ -14,6 +14,7 @@
 
 #include "imgui.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -28,6 +29,7 @@ struct Finger {
 SDL_Window* g_window = nullptr;
 std::vector<Finger> g_fingers;
 bool g_menu_tapped = false;
+TouchLook g_look;
 bool g_fast_forward_shown = false;
 #ifdef __ANDROID__
 bool g_shown = true;
@@ -37,6 +39,7 @@ bool g_shown = false;                               // desktops have a keyboard
 
 struct Layout {
     float u;                                        // a hundredth of the screen's height
+    float scale;                                    // the size chosen (1: 100%)
     ImVec2 dpad; float dpad_radius;
     ImVec2 face[3]; float face_radius;              // A, B, C
     ImVec2 start, start_half;                       // centre and half size
@@ -49,17 +52,21 @@ Layout layout()
     const ImVec2 size = ImGui::GetIO().DisplaySize;
     Layout l;
     const float u = l.u = size.y / 100.0f, w = size.x, h = size.y;
-    l.dpad = ImVec2(24 * u, h - 27 * u);
-    l.dpad_radius = 18 * u;
-    l.face_radius = 8.5f * u;
-    l.face[0] = ImVec2(w - 52 * u, h - 17 * u);
-    l.face[1] = ImVec2(w - 32 * u, h - 25 * u);
-    l.face[2] = ImVec2(w - 12 * u, h - 33 * u);
+    // The D-pad and A, B and C grow from their corners of the screen (moved in and up from them
+    // by the settings); their margins stay.
+    const float s = l.scale = g_look.size / 100.0f;
+    const float in = g_look.in * u, up = g_look.up * u;
+    l.dpad_radius = 18 * s * u;
+    l.dpad = ImVec2(in + (6 + 18 * s) * u, h - up - (9 + 18 * s) * u);
+    l.face_radius = 8.5f * s * u;
+    l.face[0] = ImVec2(w - in - (3.5f + 48.5f * s) * u, h - up - (8.5f + 8.5f * s) * u);
+    l.face[1] = ImVec2(w - in - (3.5f + 28.5f * s) * u, h - up - (8.5f + 16.5f * s) * u);
+    l.face[2] = ImVec2(w - in - (3.5f + 8.5f * s) * u, h - up - (8.5f + 24.5f * s) * u);
     l.start = ImVec2(w / 2, h - 6 * u);
     l.start_half = ImVec2(8 * u, 3 * u);
     // Fast forward: Start's size, under the row of A, B and C (below B and C, right of A),
     // its touch area (as large as Start's) clear of theirs.
-    l.forward = ImVec2(w - 22 * u, h - 7 * u);
+    l.forward = ImVec2(w - in - (3.5f + 18.5f * s) * u, h - up - 7 * u);
     l.forward_half = l.start_half;
     // The menu button keeps inside the safe area: phones draw into the camera's cutout, which
     // sits in a corner in landscape. There is room beside a 16:9 picture on wider screens.
@@ -173,6 +180,11 @@ void touch_event(const SDL_Event& event)
     }
 }
 
+void touch_set_look(const TouchLook& look)
+{
+    g_look = look;
+}
+
 uint8_t touch_buttons()
 {
     if (!g_shown)
@@ -224,8 +236,8 @@ void touch_draw()
     const Layout l = layout();
     const uint8_t held = touch_buttons();
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
-    const ImU32 fill = IM_COL32(255, 255, 255, 40), pressed = IM_COL32(255, 255, 255, 110);
-    const ImU32 line = IM_COL32(255, 255, 255, 120), text = IM_COL32(255, 255, 255, 170);
+    auto white = [](int alpha) { return IM_COL32(255, 255, 255, std::min(255, alpha * g_look.opacity / 100)); };
+    const ImU32 fill = white(40), pressed = white(110), line = white(120), text = white(170);
     const float thick = 0.4f * l.u;
 
     // D-pad: a ring, with the held direction's arrows lit.
@@ -241,7 +253,7 @@ void touch_draw()
     }
 
     ImFont* font = ImGui::GetFont();
-    const float letter = 7 * l.u;
+    const float letter = 7 * l.u * l.scale;
     auto label = [&](ImVec2 centre, const char* s, float size) {
         const ImVec2 extent = font->CalcTextSizeA(size, 1e9f, 0, s);
         draw->AddText(font, size, ImVec2(centre.x - extent.x / 2, centre.y - extent.y / 2), text, s);

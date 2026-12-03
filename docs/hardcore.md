@@ -5,13 +5,15 @@ nav_order: 5.5
 
 # Hardcore
 
-The game's options screen (Start at the title) has a fourth difficulty, HARDCORE, after HARD: B and C go round NORMAL, HARD, HARDCORE and PRACTICE. It plays as Hard, with every Hard rule of the game, and also:
+The game's options screen (Start at the title, then New Game or No Save when [Save Slots](settings.md#game) is on) has a fourth difficulty, HARDCORE, after HARD: B and C go round NORMAL, HARD, HARDCORE and PRACTICE. It plays as Hard, with every Hard rule of the game, and also:
 
 - Every level starts with 1 power.
 - One try for the whole game, and no continues: a lost try ends it.
 - No extra tries: the extra-try items give nothing, and the score awards none.
 
 Hardcore and [Boss Rush](boss-rush.md) don't go together: ticking BOSS RUSH switches HARDCORE to HARD, and choosing HARDCORE unticks BOSS RUSH.
+
+With [Save Slots](settings.md#game) on, a Hardcore game is saved at each stage's start like any other, so you can stop and go on later from Load Game (it stays Hardcore, and its slot says HARDCORE). But losing your try deletes the save at that moment, and quitting the port during the fall or at the game over doesn't bring it back. Save states stay off.
 
 The choice stays for the rest of the session, as the screen's other choices do, and the attract demo is never played as Hardcore.
 

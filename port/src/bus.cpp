@@ -65,6 +65,8 @@ uint16_t Bus::read16(uint32_t address)
             at_main_loop = nullptr;
             run();
         }
+        if ((address & 0xFFFF) == 0xF300 && each_main_loop && current_pc() == kMainLoopRead)
+            each_main_loop(*this);
         return ram[address & 0xFFFF] << 8 | ram[(address + 1) & 0xFFFF];
     }
     if (address >= 0xC00000 && address < 0xC00020)
@@ -232,6 +234,8 @@ void Bus::start_game_at_stage()
     set_word(0xF320, 0);
     ram[0xF41D] = 0;                                // not paused
     set_word(0xF302, 0);                            // VIntMode, as the title screen leaves it
+    std::fill(ram + 0xFF2B, ram + 0xFF30, (uint8_t)0);  // no save slot's game (save_slots.cpp)
+    std::fill(ram + 0xFF50, ram + 0xFF60, (uint8_t)0);
     stage_lock = jump_stage;
     jump_stage = -1;
     apply_stage_select();

@@ -110,6 +110,9 @@ public:
     // not yet overlaid by the menu: save state thumbnails.
     bool read_picture(std::vector<uint8_t>& rgb, int& width, int& height);
     // A texture (linear filtering) holding `rgb` rows, top first; `reuse`: one to refill.
+    // Draws a texture (rgb_texture's) over the last frame: a rectangle of its area, each number
+    // 0-1 of it (left, top, width, height).
+    void draw_over(unsigned texture, int texture_width, int texture_height, float left, float top, float width, float height);
     unsigned rgb_texture(const uint8_t* rgb, int width, int height, unsigned reuse = 0);
     void free_texture(unsigned texture);
 
@@ -117,6 +120,7 @@ private:
     void read_rgb(int x, int y, int width, int height, std::vector<uint8_t>& rgb);
     SDL_Window* window = nullptr;
     unsigned texture = 0, program = 0, vao = 0;
+    unsigned over_fbo = 0;                      // (draw_over)
     int picture_x = 0, picture_y = 0, picture_w = 0, picture_h = 0;    // the last picture's area (GL, from the bottom)
     int tex_width = 0, tex_height = 0;
     // The CRT shader at half size and the pass enlarging it (Android only; see draw()).

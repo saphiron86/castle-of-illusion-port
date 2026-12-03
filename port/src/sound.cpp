@@ -122,6 +122,58 @@ void Opn2::generate_sample(output_data* out)
     out->data[1] = (out->data[1] * 128) / 6;
 }
 
+void Opn2::generate_sample(double out[2], const double gain[6])
+{
+    // As generate (with the ladder effect) or generate_sample (without), channel by channel.
+    m_fm.clock(fm_engine::ALL_CHANNELS);
+    out[0] = out[1] = 0;
+    for (int channel = 0; channel < 6; channel++) {
+        output_data sample;
+        sample.clear();
+        if (channel == 5 && m_dac_enable) {
+            const int32_t dacval = int16_t(m_dac_data << 7) >> 7;
+            sample.data[0] = m_fm.regs().ch_output_0(0x102) ? dacval : 0;
+            sample.data[1] = m_fm.regs().ch_output_1(0x102) ? dacval : 0;
+        } else {
+            m_fm.output(sample, 5, 256, 1 << channel);
+        }
+        for (int c = 0; c < 2; c++)
+            out[c] += gain[channel] * (ladder ? dac_discontinuity(sample.data[c]) : sample.data[c]);
+    }
+    const double scale = ladder ? 128.0 * 64 / (6 * 65) : 128.0 / 6;
+    out[0] *= scale;
+    out[1] *= scale;
+}
+
+// Which channels the driver's effects play on: its effect tracks (Z80 $1E20, 8 of $30 bytes:
+// two for the $C7-$CF effects, then FM 3-6 and PSG 1-3) are playing while bit 7 of their first
+// byte is set; the second is the channel ($02, $04-$06: FM 3-6; $80, $A0, $C0: PSG). PSG 3's
+// noise goes with it. An FM channel stays the effect's after its track ends, while the last
+// note dies away, until the music keys a note on there.
+void Sound::update_owners()
+{
+    bool fm[6] = {};
+    std::fill(psg_effect, psg_effect + 4, false);
+    for (int t = 0; t < 8; t++) {
+        const uint8_t* track = bus.z80_ram + 0x1E20 + t * 0x30;
+        if (!(track[0] & 0x80))
+            continue;
+        const uint8_t channel = track[1];
+        if (channel & 0x80) {
+            const int n = (channel >> 5) & 3;
+            psg_effect[n] = true;
+            if (n == 2)
+                psg_effect[3] = true;
+        } else if (channel <= 2) {
+            fm[channel] = true;
+        } else if (channel >= 4 && channel <= 6) {
+            fm[channel - 1] = true;
+        }
+    }
+    for (int c = 0; c < 6; c++)
+        fm_effect[c] |= fm[c];
+}
+
 void Sound::set_reset(bool held)
 {
     if (held && !reset_held) {
@@ -176,15 +228,32 @@ void Sound::run(double z80_cycles, std::vector<int16_t>& out)
             }
         }
 
-        ymfm::ym2612::output_data ym_out;
         ym.ladder = !clear_fm;
-        ym.generate_sample(&ym_out);
-        int32_t psg_out = clean_psg ? psg.sample_clean(psg_steps_per_sample) : psg.sample(psg_steps_per_sample);
+        double chips[2];                            // both chips together
+        if (music_gain == 1.0f && effects_gain == 1.0f) {
+            ymfm::ym2612::output_data ym_out;
+            ym.generate_sample(&ym_out);
+            const int32_t psg_out = clean_psg ? psg.sample_clean(psg_steps_per_sample) : psg.sample(psg_steps_per_sample);
+            for (int c = 0; c < 2; c++)
+                chips[c] = ym_out.data[c] + psg_out;
+        } else {
+            update_owners();
+            double fm[6];
+            float square[4];
+            for (int c = 0; c < 6; c++)
+                fm[c] = fm_effect[c] ? effects_gain : music_gain;
+            for (int c = 0; c < 4; c++)
+                square[c] = psg_effect[c] ? effects_gain : music_gain;
+            ym.generate_sample(chips, fm);
+            const double psg_out = psg.sample_gains(psg_steps_per_sample, square, clean_psg);
+            chips[0] += psg_out;
+            chips[1] += psg_out;
+        }
         // Model 1 Low-Pass: first order at 3390 Hz (BlastEm's default for a Model 1).
         static const double kLowPass = 1.0 - std::exp(-2.0 * 3.14159265358979 * 3390.0 / (kYmClock / kYmClocksPerSample));
         for (int c = 0; c < 2; c++) {
             // First-order high-pass (about 5 Hz) removes the constant offset of the chips' outputs.
-            double in = ym_out.data[c] + psg_out;
+            double in = chips[c];
             dc_out[c] = in - dc_in[c] + 0.9994 * dc_out[c];
             dc_in[c] = in;
             lp[c] += kLowPass * (dc_out[c] - lp[c]);
@@ -210,8 +279,16 @@ void Sound::z80_write(void* user, uint16_t address, uint8_t value)
     Sound& s = *static_cast<Sound*>(user);
     if (address < 0x4000)
         s.bus.z80_ram[address & 0x1FFF] = value;
-    else if (address < 0x6000)
+    else if (address < 0x6000) {
         s.ym.write(address & 3, value);
+        if ((address & 3) == 0)
+            s.fm_address = value;
+        else if ((address & 3) == 1 && s.fm_address == 0x28 && (value & 0xF0) && (value & 3) != 3) {
+            // A key on: the channel is the music's again unless an effect is still playing there.
+            s.fm_effect[(value & 3) + (value & 4 ? 3 : 0)] = false;
+            s.update_owners();
+        }
+    }
     else if (address < 0x6100)
         s.bank = ((s.bank >> 1) | ((value & 1) << 8)) & 0x1FF;   // one bit per write, LSB first
     else if (address == 0x7F11)

@@ -347,7 +347,7 @@ bool picture(Picture& out, double back)
     return out.strength > 0;
 }
 
-void mix(std::vector<int16_t>& audio, int sample_rate)
+void mix(std::vector<int16_t>& audio, int sample_rate, float gain)
 {
     for (size_t i = 0; i < g.thunders.size();)
         if (g.frame >= g.thunders[i].at) {
@@ -359,7 +359,7 @@ void mix(std::vector<int16_t>& audio, int sample_rate)
     if (g_voice_at >= g_voice.size())
         return;
     for (size_t i = 0; i < audio.size() && g_voice_at < g_voice.size(); i++, g_voice_at++) {
-        const int v = audio[i] + (int)std::lround(g_voice[g_voice_at] * 32767.0f);
+        const int v = audio[i] + (int)std::lround(g_voice[g_voice_at] * gain * 32767.0f);
         audio[i] = (int16_t)std::clamp(v, -32768, 32767);
     }
 }

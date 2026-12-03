@@ -77,9 +77,11 @@ struct MenuState {
     const std::string* slot_labels;
     const SlotPicture* slot_pictures;   // (5) the game as each slot was saved
     const char* states_blocked;
+    bool* save_slots;           // Game > Save Slots, edited in place
+    bool crash_report;          // there is a crash report to copy (Debug)
 };
 
-enum class MenuAction { None, Reset, Exit, ToggleWidescreen, ToggleFullscreen, ToggleEasyBounce, ToggleSmoothSwing, ToggleSmoothScroll, ToggleMdPlus, ImportMdPlus, OpenSettingsFolder, GoToStage, QuickSettings, OpenReleases, ToggleUpdateCheck, ToggleGpuRenderer, ToggleTexturePacks, ChooseTexturePack, AllEnhancements, SaveState, LoadState, ChooseSaveSlot };
+enum class MenuAction { None, Reset, Exit, ToggleWidescreen, ToggleFullscreen, ToggleEasyBounce, ToggleSmoothSwing, ToggleSmoothScroll, ToggleMdPlus, ImportMdPlus, OpenSettingsFolder, CopySystemInfo, CopyCrashReport, GoToStage, QuickSettings, OpenReleases, ToggleUpdateCheck, ToggleGpuRenderer, ToggleTexturePacks, ChooseTexturePack, AllEnhancements, SaveState, LoadState, ChooseSaveSlot };
 
 struct MenuChoice {
     MenuAction action = MenuAction::None;

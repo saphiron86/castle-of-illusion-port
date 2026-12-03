@@ -16,12 +16,13 @@ An unofficial PC (Windows, Linux and Steam Deck) and Android port of the US Sega
 - **Display options:** HQ2x-HQ4x and cleanEdge upscalers, scanlines, and a CRT shader with adjustable mask, glow and curvature.
 - **Exact gameplay:** the game's own code runs, translated to native code as it starts, frame for frame as on the console. Every enhancement can be switched off (F3 gives the original game).
 - **Two-player co-op:** a second player drops in at any time during a level and plays a second Mickey on the same screen (Windows and Linux).
+- **Save slots:** three slots that save your progress by themselves at each stage, with New Game and Load Game screens (F3's Vanilla setting leaves them out).
 - **Boss Rush:** the six boss fights back to back, timed to 1/100 s, from the game's options screen.
 - **Hardcore:** Hard with 1 power at every level, one try for the whole game and no continues.
 - **MD+ soundtrack packs:** play a fan-made CD-quality soundtrack in place of the game's music.
 - **Texture packs (experimental):** draw the game with redrawn art at four times the size, made from your own ROM with the included art dump tool. Still being worked on: you may run into bugs.
 - **Cheats:** invincibility, infinite power, tries, items and continues, faster walking, moon jump and more.
-- **Controllers and touch:** keyboard, any SDL-supported controller, the Steam Deck's controls, and on-screen controls on Android.
+- **Controllers and touch:** remappable keyboard and controller buttons, any SDL-supported controller, the Steam Deck's controls, and on-screen controls on Android.
 - **Story fast forward:** hold Backspace (Y on a controller) to run story scenes at four times their speed.
 
 ## How to play
@@ -66,6 +67,8 @@ On an Android TV such as the NVIDIA Shield, you can also play with the remote wh
 | Fast forward (story scenes) | Backspace (hold) | Y (hold) |
 | Port menu | F1     | Back (View)              |
 | Save / load state (Game menu) | F5 / F7 | View + LB / View + RB |
+
+These are the defaults: Game > Controls... in the menu changes the keys and buttons, for each player in co-op, and the on-screen controls' size, opacity and place. F1 and the View button always open the menu.
 
 With the NVIDIA Shield's remote, held sideways with its top to the left: the D-pad moves (turned a quarter turn), the centre button is Start, Back opens the menu, and the three buttons after Back along the same edge (fast forward, play/pause and rewind) are A, B and C.
 

@@ -31,6 +31,8 @@ public:
     // Optional: run once, then cleared, the next time the main loop reads GameState (no game
     // routine in progress: co-op switches ROM images there, so no return lands in a patch).
     std::function<void()> at_main_loop;
+    // Optional: run every time the main loop reads GameState, before its routine (Save Slots).
+    void (*each_main_loop)(Bus& bus) = nullptr;
     std::vector<uint16_t> watches;  // RAM words (low 16 bits of the address) whose writes are logged
     Vdp* vdp = nullptr;
     Sound* sound = nullptr;

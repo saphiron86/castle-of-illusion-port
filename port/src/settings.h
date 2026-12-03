@@ -9,7 +9,7 @@
 #include "display.h"
 
 // The settings Quick Settings switches together: widescreen, the graphics enhancements and
-// the sound enhancements (Enhancements > Audio, but MD+).
+// the sound enhancements (Enhancements > Audio, but MD+), and Save Slots.
 struct Look {
     bool widescreen = true;
     bool smooth_swing = true;
@@ -27,6 +27,7 @@ struct Look {
     bool clean_psg = true;
     bool low_pass = false;
     bool stage4_storm = true;
+    bool save_slots = true;
     bool operator==(const Look& o) const;
     bool operator!=(const Look& o) const { return !(*this == o); }
 };
@@ -56,6 +57,15 @@ struct Settings {
     bool remove_sprite_limit = true;
     bool smooth_animation = true;   // Smooth Animation (Enhancements > Graphics > Enhancements; smooth_animation.h)
     bool stage4_storm = true;       // Weather - Stage 4 (Enhancements > Graphics > Enhancements; storm.h)
+    // Game > Volume, in percent (sound.h, volume_gain).
+    int master_volume = 100;
+    int music_volume = 100;     // the game's music and the MD+ soundtrack
+    int effects_volume = 100;   // the game's sound effects and stage 4's thunder
+    // Game > Controls... > Touch (touch.h's TouchLook). The bindings are bindings.h's g_bindings,
+    // saved with these.
+    int touch_size = 100;       // percent
+    int touch_opacity = 100;    // percent
+    int touch_in = 0, touch_up = 0;     // hundredths of the screen's height
     bool vsync = true;
     bool show_fps = false;
     bool show_coordinates = false;  // Debug > Show Coordinates
@@ -72,6 +82,7 @@ struct Settings {
     bool texture_packs = true;      // Graphics > Texture Packs: draw with a pack from texture_packs/
     std::string texture_pack;       // the pack chosen (its folder's name; empty: the first found)
     int save_slot = 1;              // Game > Save Slot: the save state slot Save and Load use (1-5)
+    bool save_slots = true;         // Game > Save Slots: the New / Load Game screens, saving by itself (save_slots.h)
     bool tv_remote_help_shown = false;  // the TV remote's first-time notice has been shown (tv_remote.h)
     CrtSettings crt;
     int quick = 0;                  // Quick Settings in use (Quick)
@@ -87,6 +98,8 @@ Settings load_settings();
 
 // Writes all settings; prints a warning if the file can't be written.
 void save_settings(const Settings& settings);
+// The settings file's lines, as they are now (for the system information).
+std::string settings_text(const Settings& settings);
 
 // The folder that holds the settings file (empty if there is none).
 std::string settings_folder();

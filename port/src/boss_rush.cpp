@@ -43,6 +43,8 @@ constexpr uint32_t kDrawOptions = kBossRushOrigin, kCursorMain = kBossRushOrigin
 constexpr uint32_t kHardcore = 0x0D1000, kHardcoreRow = kHardcore, kHardcoreRedraw = kHardcore + 6,
                    kHardcoreStart = kHardcore + 12, kHardcoreLevel = kHardcore + 18, kHardcoreTryItem = kHardcore + 24,
                    kOptionsWrap = kHardcore + 30;
+// Save Slots (save_slots.asm).
+constexpr uint32_t kSaveOptions = 0x0D1800, kSaveFrame = 0x0D1806, kSaveCursor = 0x0D180C;
 // Co-op (coop.asm, at its own address past Hardcore's).
 constexpr uint32_t kCoopObjects = 0x0D2000, kCoopCameraTarget = 0x0D2006, kCoopTouchHurts = 0x0D200C,
                    kCoopTouchHurts2 = 0x0D2012, kCoopBouncedOn = 0x0D2018, kCoopTouches = 0x0D201E,
@@ -115,8 +117,11 @@ const std::vector<Patch>& patches()
         // GameState_08: draw BOSS RUSH and its sign after the labels.
         {0x009EEE, {0x20, 0x3C, 0x1D, 0x1C, 0x1B, 0x1A, 0x4E, 0xBA, 0x08, 0x6C}, jsr(kDrawOptions) + kNop + kNop,
          "options labels"},
+        // Save Slots' screens, before the options screen (GameState_08 and GameState_0A).
+        {0x009E96, {0x33, 0xF8, 0xFF, 0x08, 0x00, 0xC0, 0x00, 0x04}, jmp(kSaveOptions) + kNop, "options setup"},
+        {0x009F38, {0x1A, 0x38, 0xF3, 0x09, 0x6B, 0x00, 0x00, 0x8E}, jmp(kSaveFrame) + kNop, "options frame"},
         // The cursor: state dispatch, where it settles on a row, and the value redraw.
-        {0x003FC2, {0x43, 0xFA, 0x00, 0x06, 0x4E, 0xFA, 0xDC, 0xAC}, jmp(kOptionsWrap) + kNop, "cursor states"},   // (wraps the top and bottom rows, then kCursorMain)
+        {0x003FC2, {0x43, 0xFA, 0x00, 0x06, 0x4E, 0xFA, 0xDC, 0xAC}, jmp(kSaveCursor) + kNop, "cursor states"},   // (Save Slots' screens, then kOptionsWrap: wraps the top and bottom rows, then kCursorMain)
         {0x004158, {0x11, 0x78, 0xF4, 0x1E, 0x00, 0x03, 0x52, 0x28, 0x00, 0x03}, jsr(kSetRowState) + kNop + kNop,
          "cursor settles (up)"},
         {0x0041A8, {0x11, 0x78, 0xF4, 0x1E, 0x00, 0x03, 0x52, 0x28, 0x00, 0x03}, jsr(kSetRowState) + kNop + kNop,

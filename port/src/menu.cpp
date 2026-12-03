@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "bindings.h"
+#include "controls_menu.h"
 #include "stages.h"
 #include "touch.h"
 
@@ -197,6 +199,8 @@ void menu_shutdown()
 
 bool menu_event(const SDL_Event& event)
 {
+    if (controls_capture_event(event))              // a key or button to bind
+        return true;
     ImGui_ImplSDL3_ProcessEvent(&event);
     if (!g_open)
         return false;
@@ -207,6 +211,10 @@ bool menu_event(const SDL_Event& event)
         // to go back from, so B closes the menu. (With a menu open, ImGui closes that menu.)
         if (event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST && crt_window_focused()) {
             g_crt_window = false;
+            return true;
+        }
+        if (event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST && controls_window_focused()) {
+            controls_window_close();
             return true;
         }
         if (event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST
@@ -226,6 +234,9 @@ bool menu_event(const SDL_Event& event)
         if (event.key.key == SDLK_F1 || event.key.key == SDLK_AC_BACK || event.key.key == SDLK_F2 || event.key.key == SDLK_F3
             || event.key.key == SDLK_F4 || event.key.key == SDLK_F11 || event.key.key == SDLK_F12
             || (event.key.key == SDLK_RETURN && (event.key.mod & SDL_KMOD_ALT)))
+            return false;
+        if (!io.WantTextInput && event.key.scancode == (SDL_Scancode)bindings::g_bindings.at(bindings::Keyboard, 0, bindings::Menu)
+            && event.key.scancode != SDL_SCANCODE_UNKNOWN)
             return false;
         return io.WantCaptureKeyboard;
     case SDL_EVENT_TEXT_INPUT:
@@ -247,6 +258,7 @@ void menu_toggle(bool from_gamepad)
     g_open = !g_open;
     g_focus_bar = g_open && from_gamepad;
     if (!g_open) {
+        controls_capture_cancel();
         ImGui::ClosePopupsExceptModals();
         ImGui::SetWindowFocus(nullptr);             // drop keyboard focus with the menu
     }
@@ -254,10 +266,11 @@ void menu_toggle(bool from_gamepad)
 
 void menu_remote_nav(bool on) { g_remote_nav = on; }
 
-bool menu_wants_keyboard() { return g_open && ImGui::GetIO().WantCaptureKeyboard; }
+bool menu_wants_keyboard() { return g_open && (ImGui::GetIO().WantCaptureKeyboard || controls_capturing()); }
 
 MenuChoice menu_frame(const MenuState& state)
 {
+    controls_menu_new_frame();
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
@@ -271,7 +284,7 @@ MenuChoice menu_frame(const MenuState& state)
         // keyboard: an unfocused bar lets the game have the arrow keys.)
         const ImGuiContext& g = *ImGui::GetCurrentContext();
         const bool refocus = g_focus_bar
-            || ((g.NavInputSource == ImGuiInputSource_Gamepad || g_remote_nav) && g.NavWindow != bar && !g_crt_window
+            || ((g.NavInputSource == ImGuiInputSource_Gamepad || g_remote_nav) && g.NavWindow != bar && !g_crt_window && !controls_window_open()
                 && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId));
         if (g_focus_bar)
             g_last_menu = 0;
@@ -295,13 +308,15 @@ MenuChoice menu_frame(const MenuState& state)
                 choice.action = MenuAction::Reset;
             ImGui::Separator();
             const bool states = !state.states_blocked;
-            if (ImGui::MenuItem("Save", "F5", false, states))
+            const std::string save_key = bindings::key_label(bindings::g_bindings.at(bindings::Keyboard, 0, bindings::SaveState));
+            const std::string load_key = bindings::key_label(bindings::g_bindings.at(bindings::Keyboard, 0, bindings::LoadState));
+            if (ImGui::MenuItem("Save", save_key.c_str(), false, states))
                 choice.action = MenuAction::SaveState;
             if (states)
                 ImGui::SetItemTooltip("Saves the game as it is now to slot %d.", state.save_slot);
             else
                 ImGui::SetItemTooltip("%s.", state.states_blocked);
-            if (ImGui::MenuItem("Load", "F7", false, states))
+            if (ImGui::MenuItem("Load", load_key.c_str(), false, states))
                 choice.action = MenuAction::LoadState;
             if (states)
                 ImGui::SetItemTooltip("Goes back to the game saved in slot %d.", state.save_slot);
@@ -330,6 +345,17 @@ MenuChoice menu_frame(const MenuState& state)
                 }
                 ImGui::EndMenu();
             }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Save Slots", nullptr, *state.save_slots)) {
+                *state.save_slots = !*state.save_slots;
+                choice.save_settings = true;
+            }
+            ImGui::SetItemTooltip("New Game and Load Game after the title screen, with three slots that save your\n"
+                                  "progress by themselves at the start of each stage. Not in Boss Rush; a\n"
+                                  "Hardcore game's save is deleted when you die.\n"
+                                  "Off: the original's way into the game, and nothing is saved.");
+            ImGui::Separator();
+            choice.save_settings |= controls_menu_items();
             ImGui::Separator();
             if (state.update_tag) {
                 char label[96];
@@ -697,6 +723,16 @@ MenuChoice menu_frame(const MenuState& state)
             ImGui::SetItemTooltip("Opens the folder that holds settings.ini.");
 #endif
             ImGui::Separator();
+            if (ImGui::MenuItem("Copy System Info"))
+                choice.action = MenuAction::CopySystemInfo;
+            ImGui::SetItemTooltip("Copies the version, your hardware and your settings to the clipboard,\n"
+                                  "to paste into a bug report.");
+            if (ImGui::MenuItem("Copy Crash Report", nullptr, false, state.crash_report))
+                choice.action = MenuAction::CopyCrashReport;
+            ImGui::SetItemTooltip(state.crash_report
+                ? "Copies the report of the last crash to the clipboard, to paste into a bug report."
+                : "The game has not crashed.");
+            ImGui::Separator();
             if (ImGui::MenuItem("Show Coordinates", nullptr, *state.show_coordinates)) {
                 *state.show_coordinates = !*state.show_coordinates;
                 choice.save_settings = true;
@@ -741,6 +777,8 @@ MenuChoice menu_frame(const MenuState& state)
     }
     if (g_open && g_crt_window && crt_settings_window(*state.crt))
         choice.save_settings = true;
+    if (g_open)
+        choice.save_settings |= controls_window();
     // Top right, below the menu bar when it is open: the status line (menu_status), then the
     // frame rate and the coordinates below it.
     float status_bottom = 0.0f;
@@ -853,7 +891,7 @@ MenuChoice menu_frame(const MenuState& state)
     }
     draw_hint();
     draw_notices();
-    if (!g_open)
+    if (!g_open || controls_touch_preview())
         touch_draw();
     ImGui::Render();
     return choice;

@@ -57,6 +57,10 @@
 //   --state-hash FILE  (headless) write each game frame's number, picture and machine hash
 //   --save-state-at N FILE  (headless) save a state as game frame N ends
 //   --load-state FILE  (headless) start from a save state; game frames count on from its own
+//   --save-slots the save slots' screens and saving (save_slots.h), off otherwise in headless
+//                runs and with --stage or --go-to-stage; --no-save-slots: off for this run;
+//   --saves DIR  keep their saves in DIR instead of the settings folder's saves/
+//   --crash-test KIND  crash after three seconds (windowed; the kinds are in crash_log.h)
 //   --show-touch show the touch controls on a desktop too (windowed)
 //   --interp-back X  with --dump: draw the last frame as interpolation would X frames earlier (0-1)
 //   --refresh HZ treat the display as running at HZ (windowed; for testing the pacing)
@@ -77,7 +81,6 @@
 #include "android_mdplus.h"
 #include "android_rom.h"
 #include <GLES3/gl3.h>
-#include <android/log.h>
 #include <thread>
 #include <unistd.h>
 #endif
@@ -109,12 +112,16 @@
 #include <functional>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "bindings.h"
+#include "save_slots.h"
 #include "boss_rush.h"
 #include "bus.h"
 #include "cheats.h"
+#include "controls_menu.h"
 #include "display.h"
 #include "fade.h"
 #include "gpu_vdp.h"
@@ -126,6 +133,7 @@
 #include "menu.h"
 #include "update_check.h"
 #include "coop.h"
+#include "crash_log.h"
 #include "tv_remote.h"
 
 #ifdef __ANDROID__
@@ -2885,10 +2893,13 @@ std::string gpu_vdp_build_text(float& progress)
     const double elapsed = gpu_shader::elapsed(), expected = gpu_shader::expected();
     if (elapsed < 0.5 && !g_gpu_hold)
         return {};
-    progress = (float)std::min(elapsed / expected, 0.97);
+    static float shown = 0;                         // (a new estimate never takes it back)
+    progress = shown = std::max(shown, (float)std::min({elapsed / expected, gpu_shader::most_done(), 0.97}));
     const int left = (int)std::ceil(expected - elapsed);
     std::string text = "Preparing the GPU renderer (once for each version)\n";
-    text += left >= 2 ? "About " + std::to_string(left) + " seconds left" : "Almost done";
+    text += !gpu_shader::expected_known() ? "This can take a few minutes" : left >= 2 ? "About " + std::to_string(left) + " seconds left"
+          : gpu_shader::most_done() < 0.9 ? ""        // (the estimate, another build's, was too short)
+          : elapsed < expected * 1.2 + 1 ? "Almost done" : "Taking longer than expected";
     return text;
 }
 
@@ -3206,7 +3217,7 @@ void run_frame(uint32_t* pixels)
         TIMED(g_time_sound, g_sound.run(kZ80CyclesPerLine, g_audio));
     }
     TIMED(g_time_video, finish_render_batch());     // (the worker threads' rows)
-    storm::mix(g_audio, g_sound.sample_rate());     // Weather - Stage 4's thunder
+    storm::mix(g_audio, g_sound.sample_rate(), g_sound.effects_gain);   // Weather - Stage 4's thunder
 }
 
 // Weather - Stage 4: the rain over the picture the GPU drew (`back`: a picture between frames).
@@ -3860,28 +3871,36 @@ void coop_ended()
     g_bus.ram[0xF409] |= 0x0F;                  // HudDirty: DrawHud writes them, the items and the score
 }
 
-// Every controller's buttons together (coop.cpp reads them one by one).
+// Game > Volume: each percentage squared (as loudness is heard), so 100% is exactly 1.
+void apply_volume(const Settings& s)
+{
+    auto gain = [](int percent) { return (float)(percent * percent) / 10000.0f; };
+    g_sound.music_gain = gain(s.master_volume) * gain(s.music_volume);
+    g_sound.effects_gain = gain(s.master_volume) * gain(s.effects_volume);
+}
+
+// Every controller's buttons together (coop.cpp reads them one by one), by either player's bindings.
 uint8_t gamepad_buttons()
 {
     uint8_t b = 0;
     for (SDL_Gamepad* pad : g_gamepads)
-        b |= read_pad(pad);
+        b |= read_pad(pad, 0) | read_pad(pad, 1);
     return b;
 }
 
-// The fast forward button (see kFastForward): Y on a controller (North), Backspace on the
-// keyboard. Neither is one of the game's buttons.
+// The fast forward button (see kFastForward): unless rebound (bindings.h), Y on a controller,
+// Backspace on the keyboard. Neither is one of the game's buttons.
 bool gamepad_fast_forward()
 {
     for (SDL_Gamepad* pad : g_gamepads)
-        if (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_NORTH))
+        if (bindings::pad_held(pad, bindings::g_bindings.at(bindings::Pad, 0, bindings::FastForward)))
             return true;
     return false;
 }
 
 bool keyboard_fast_forward()
 {
-    return SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_BACKSPACE];
+    return bindings::key_held(bindings::g_bindings.at(bindings::Keyboard, 0, bindings::FastForward));
 }
 
 }  // namespace
@@ -6167,46 +6186,66 @@ void show_console()
 #endif
 }
 
-#ifdef __ANDROID__
-// Android drops what a program writes to stdout and stderr; this sends it, line by line, to the
-// log instead (adb logcat -s COI), so the port's messages (a shader that won't compile, an MD+
-// pack not used) can be read on a phone too.
-void log_output()
+// Debug > Copy System Info, and the top of a crash report: the computer, what draws and plays,
+// and the settings. No paths or names.
+std::string system_info(SDL_Window* window, bool rom_is_us, const Settings& settings)
 {
-    int fds[2];
-    if (pipe(fds) != 0)
-        return;
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    std::setvbuf(stderr, nullptr, _IONBF, 0);
-    dup2(fds[1], STDOUT_FILENO);
-    dup2(fds[1], STDERR_FILENO);
-    std::thread([fd = fds[0]] {
-        std::string line;
-        char buffer[512];
-        for (ssize_t n; (n = read(fd, buffer, sizeof(buffer))) > 0;)
-            for (ssize_t i = 0; i < n; i++) {
-                if (buffer[i] != '\n') {
-                    line += buffer[i];
-                    continue;
-                }
-                __android_log_write(ANDROID_LOG_INFO, "COI", line.c_str());
-                line.clear();
-            }
-    }).detach();
+    std::string s = crash_log::computer_info();
+    using GetString = const unsigned char* (*)(unsigned);
+    if (const auto get = reinterpret_cast<GetString>(SDL_GL_GetProcAddress("glGetString")))
+        for (const auto& [name, value] : {std::pair<const char*, unsigned>{"Graphics: ", 0x1F01}, {"OpenGL: ", 0x1F02}})
+            if (const unsigned char* text = get(value))
+                s += std::string(name) + reinterpret_cast<const char*>(text) + "\n";
+    char line[256];
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window))) {
+        std::snprintf(line, sizeof(line), "Display: %d x %d at %.2f Hz, scale %.2f (%s)\n", mode->w, mode->h,
+                      mode->refresh_rate, mode->pixel_density, SDL_GetCurrentVideoDriver());
+        s += line;
+    }
+    std::snprintf(line, sizeof(line), "Window: %d x %d%s\n", w, h,
+                  SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN ? ", fullscreen" : "");
+    s += line;
+    s += std::string("Drawing: ") + (g_gpu ? "GPU renderer" : g_gpu_building ? "CPU (the GPU renderer is being built)"
+                                     : g_gpu_failed ? "CPU (the GPU renderer could not start)" : "CPU") + "\n";
+    s += std::string("Sound: ") + (SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "none") + "\n";
+    for (SDL_Gamepad* pad : g_gamepads)
+        s += std::string("Controller: ") + (SDL_GetGamepadName(pad) ? SDL_GetGamepadName(pad) : "unknown") + "\n";
+    s += std::string("ROM: ") + (rom_is_us ? "the US release" : "another one") + "\n";
+    s += "Texture pack: " + std::string(g_art_pack ? "in use" : "none") + ", MD+ pack: " + (g_mdplus_on ? "in use" : "none") + "\n";
+    if (current_stage()) {
+        std::snprintf(line, sizeof(line), "Stage: %d\n", current_stage());
+        s += line;
+    }
+    s += "\nSettings:\n";
+    std::istringstream lines(settings_text(settings));  // (not the file: there is none before a first change)
+    for (std::string entry; std::getline(lines, entry);)
+        s += "  " + entry + "\n";
+    return s;
 }
-#endif
 
 int main(int argc, char** argv)
 {
-#ifdef __ANDROID__
-    log_output();
-#elif defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     if (argc == 2 && std::strcmp(argv[1], "--build-gpu-programs") == 0)   // (started by the game: gpu_vdp.cpp)
         std::_Exit(gpu_shader::build_and_save() ? 0 : 1);
 #endif
     for (int i = 1; i < argc; i++)
         if (std::strcmp(argv[i], "--console") == 0)
             show_console();
+    bool windowed = true;
+    for (int i = 1; i < argc; i++)
+        if (std::strcmp(argv[i], "--frames") == 0)
+            windowed = false;
+    crash_log::start(windowed);
+#ifdef COI_NATIVE
+    std::atexit([] {                                // (a translation on the thread uses the statics: it ends first)
+        if (g_native_pending.valid())
+            g_native_pending.wait();
+    });
+#endif
+    std::string crash_test;                         // --crash-test
     std::string rom_path, dump_path, wav_path, ram_path, vram_path, cram_path, snapshot_dir, sprite_capture_dir;
     std::string art_pack_dir, dump_tiles_dir;      // --art-pack ("-": --no-art-pack), --dump-tiles
     int hd_every = 0;                               // --hd-dump-every N DIR (headless, with --art-pack): the GPU's
@@ -6224,6 +6263,8 @@ int main(int argc, char** argv)
     std::string picture_hash_path;                  // --picture-hash: one line per picture drawn
     std::string save_state_path, load_state_path;   // --save-state-at N FILE, --load-state FILE
     int save_state_frame = -1;
+    int save_slots_forced = -1;                     // --save-slots, --no-save-slots
+    std::string saves_dir;                          // --saves DIR
     int gpu_vdp = 0;                                // --gpu-vdp 1, --gpu-vdp-check 2, --no-gpu-vdp -1
     std::vector<uint32_t> peeks;                   // RAM words to print after a headless run
     bool log_state = false;                         // print each GameState change with its frame number
@@ -6240,6 +6281,7 @@ int main(int argc, char** argv)
     bool no_smooth_scroll = false, vanilla_rock_edges = false, vanilla_fades = false, vanilla_water = false, vanilla_glass = false, show_fps = false, show_coordinates = false, interpolate = false;
     bool no_interpolate = false, log_mdplus = false;
     int mdplus = -1;                                // --mdplus / --no-mdplus
+    int volumes[3] = {-1, -1, -1};                  // --master-volume, --music-volume, --effects-volume (percent)
     int clear_fm = -1, clean_psg = -1, low_pass = -1;  // --clear-fm, --clean-psg, --model1-low-pass (and --no-)
     double interp_back = -1;                        // --interp-back (testing)
     int between = 0;                                // --between N (headless): pictures between frames, each frame
@@ -6285,6 +6327,9 @@ int main(int argc, char** argv)
         else if (arg == "--clean-psg") clean_psg = 1;
         else if (arg == "--no-clean-psg") clean_psg = 0;
         else if (arg == "--model1-low-pass") low_pass = 1;
+        else if (arg == "--master-volume" && i + 1 < argc) volumes[0] = std::atoi(argv[++i]);
+        else if (arg == "--music-volume" && i + 1 < argc) volumes[1] = std::atoi(argv[++i]);
+        else if (arg == "--effects-volume" && i + 1 < argc) volumes[2] = std::atoi(argv[++i]);
         else if (arg == "--interp-back" && i + 1 < argc) interp_back = std::atof(argv[++i]);
         else if (arg == "--between" && i + 1 < argc) between = std::atoi(argv[++i]);
         else if (arg == "--layers") layers = true;
@@ -6297,6 +6342,7 @@ int main(int argc, char** argv)
         else if (arg == "--no-coop-camera") coop_camera = 0;
         else if (arg == "--cheat" && i + 1 < argc) cheats.push_back(argv[++i]);
         else if (arg == "--crt") crt = true;
+        else if (arg == "--crash-test" && i + 1 < argc) crash_test = argv[++i];
         else if (arg == "--console") {}           // handled first thing in main
         else if (arg == "--stdout" && i + 1 < argc) {   // (Android has none; an app's process outlives main)
             if (std::freopen(argv[++i], "w", stdout))
@@ -6380,6 +6426,9 @@ int main(int argc, char** argv)
             }
             g_bus.start_stage = kStageIndex[stage - 1];
         }
+        else if (arg == "--save-slots") save_slots_forced = 1;
+        else if (arg == "--no-save-slots") save_slots_forced = 0;
+        else if (arg == "--saves" && i + 1 < argc) saves_dir = argv[++i];
         else if (arg == "--no-sprite-masking") g_vdp.sprite_masking = false;
         else if (arg == "--switch-widescreen" && i + 1 < argc) switch_frames.push_back(std::atoi(argv[++i]));
         else if (arg == "--reset" && i + 1 < argc) reset_frames.push_back(std::atoi(argv[++i]));
@@ -6567,9 +6616,30 @@ int main(int argc, char** argv)
     g_sound.clear_fm = settings.clear_fm;
     g_sound.clean_psg = settings.clean_psg;
     g_sound.low_pass = settings.low_pass;
+    for (int i = 0; i < 3; i++)
+        if (volumes[i] >= 0)
+            *std::array{&settings.master_volume, &settings.music_volume, &settings.effects_volume}[i] = volumes[i];
+    for (int* v : {&settings.master_volume, &settings.music_volume, &settings.effects_volume})
+        *v = std::clamp(*v, 0, 100);
+    settings.touch_size = std::clamp(settings.touch_size, 60, 130);
+    settings.touch_opacity = std::clamp(settings.touch_opacity, 20, 200);
+    settings.touch_in = std::clamp(settings.touch_in, 0, 30);
+    settings.touch_up = std::clamp(settings.touch_up, 0, 40);
+    apply_volume(settings);
+    controls_menu_init(&settings);
     // MD+: the pack's patched ROM runs instead of the cartridge's, with the port's patches too.
     g_mdplus_on = settings.mdplus && g_mdplus.loaded();
     g_rom_original = g_mdplus_on ? g_rom_mdplus : g_rom_cartridge;
+    if (saves_dir.empty() && !settings_folder().empty())
+        saves_dir = settings_folder() + "saves";
+    save_slots::init(saves_dir.empty() ? saves_dir : saves_dir + "/", cartridge_hash());
+    g_bus.each_main_loop = save_slots::main_loop;
+    // Scripted runs go straight to the options screen unless asked otherwise.
+    if (save_slots_forced < 0 && (headless_frames != 0 || g_bus.start_stage >= 0 || !stage_jumps.empty()))
+        save_slots_forced = 0;
+    if ((Quick)settings.quick != Quick::Custom)     // (a settings file from before it was one has none)
+        settings.save_slots = quick_look((Quick)settings.quick).save_slots;
+    save_slots::g_on = save_slots_forced >= 0 ? save_slots_forced == 1 : settings.save_slots;
     g_bus.on_cartridge_write = [](uint32_t address, uint16_t value) {
         if (g_mdplus_on)
             g_mdplus.write(address, value);
@@ -6823,6 +6893,7 @@ int main(int argc, char** argv)
                 return 1;
             }
             frame = loaded.header.frame;
+            save_slots::state_loaded(g_bus, 0);
             std::printf("Loaded %s (game frame %d)\n", load_state_path.c_str(), frame);
         }
         for (int picture = 0; picture < headless_frames; picture++) {
@@ -6910,6 +6981,14 @@ int main(int argc, char** argv)
 #endif
             run_frame(pixels.data());
             gpu_vdp_finish(pixels.data(), frame, picture == headless_frames - 1);   // (read for --dump)
+            if (save_slots::picture_due()) {
+                const int w = g_out_width * g_scale, h = Vdp::kScreenHeight;
+                std::vector<uint8_t> rgb;
+                for (int i = 0; i < w * h; i++)
+                    for (int shift : {16, 8, 0})
+                        rgb.push_back((uint8_t)(pixels[i] >> shift));
+                save_slots::store_picture(rgb.data(), w, h);
+            }
             if (picture_hash_file)                  // game frame, picture (0: the frame's own), hash
                 std::fprintf(picture_hash_file, "%d 0 %016llx\n", frame, (unsigned long long)picture_hash(pixels.data()));
             if (between > 0 && g_interp.ready())    // pictures between frames, as at (between + 1) x 60 Hz
@@ -7054,6 +7133,16 @@ int main(int argc, char** argv)
             }
             std::fclose(f);
             return 0;
+        }
+        for (const save_slots::Shown& s : save_slots::shown(g_bus)) {   // the slots' pictures (a window's Display::draw_over)
+            const save_slots::Picture& p = save_slots::picture(s.slot);
+            for (int y = 0; y < save_slots::kPictureHeight; y++)
+                for (int x = 0; x < save_slots::kPictureWidth * g_scale; x++) {
+                    const uint8_t* c = &p.rgb[((size_t)(y * p.height / save_slots::kPictureHeight) * p.width
+                                               + x * p.width / (save_slots::kPictureWidth * g_scale)) * 3];
+                    pixels[(size_t)(s.y + y) * g_out_width * g_scale + ((g_out_width - kWidth) / 2 + s.x) * g_scale + x]
+                        = 0xFF000000u | c[0] << 16 | c[1] << 8 | c[2];
+                }
         }
         if (!dump_path.empty() && !save_ppm(dump_path.c_str(), pixels.data())) {
             std::fprintf(stderr, "Could not write %s\n", dump_path.c_str());
@@ -7243,6 +7332,16 @@ int main(int argc, char** argv)
         update_slot_label(slot);
         update_slot_picture(display, slot);
     }
+    // The port's own action a key or a controller's input is bound to (-1: none).
+    auto port_bound = [](bindings::Device device, int input) {
+        for (int a = bindings::kPlayerActions; input && a < bindings::kActions; a++)
+            if (bindings::g_bindings.at(device, 0, a) == input)
+                return a;
+        return -1;
+    };
+    auto port_key = [&](int input) { return port_bound(bindings::Keyboard, input); };
+    auto port_pad = [&](int input) { return port_bound(bindings::Pad, input); };
+    bool stage_picture = false;                     // a save slot's picture is due (save_slots.h)
     int picture_slot = 0;                           // a slot whose picture is taken once this frame is drawn
     bool view_combo = false;                        // View held with LB or RB (a save state shortcut)
     auto act = [&](MenuChoice choice, bool& running) {
@@ -7282,6 +7381,18 @@ int main(int argc, char** argv)
                 update_check_start();
             save_settings(settings);
             break;
+        case MenuAction::CopySystemInfo: {
+            const std::string info = system_info(window, rom_is_us, settings);
+            std::ofstream(std::filesystem::u8path(crash_log::file_path("system-info.txt"))) << info;
+            menu_notice(SDL_SetClipboardText(info.c_str()) ? "System information copied" : "The clipboard could not be used", 3.0);
+            break;
+        }
+        case MenuAction::CopyCrashReport: {
+            const std::string report = crash_log::last_crash();
+            menu_notice(report.empty() ? "There is no crash report"
+                        : SDL_SetClipboardText(report.c_str()) ? "Crash report copied" : "The clipboard could not be used", 3.0);
+            break;
+        }
         case MenuAction::OpenSettingsFolder:
             // file:///C:/... on Windows, file:///home/... elsewhere (the path starts with its own /).
             if (const std::string dir = settings_folder();
@@ -7533,6 +7644,18 @@ int main(int argc, char** argv)
                 touch_event(event);
             if (menu_event(event))
                 continue;
+            // Buttons bound to the menu, Save and Load (not View held with one: below).
+            if (const int bound = port_pad(controls_pad_pressed()); bound == bindings::Menu) {
+                menu_toggle(true);
+                update_cursor();
+                continue;
+            } else if (bound == bindings::SaveState || bound == bindings::LoadState) {
+                SDL_Gamepad* pad = SDL_GetGamepadFromID(event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION ? event.gaxis.which : event.gbutton.which);
+                if (pad && !SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK) && !menu_open()) {
+                    act({bound == bindings::SaveState ? MenuAction::SaveState : MenuAction::LoadState}, running);
+                    continue;
+                }
+            }
             if (event.type == SDL_EVENT_QUIT)
                 running = false;
 #ifdef __ANDROID__
@@ -7580,8 +7703,11 @@ int main(int argc, char** argv)
                     act({MenuAction::Reset}, running);
                 } else if (key == SDLK_F2 || key == SDLK_F3 || key == SDLK_F4) {
                     act({MenuAction::QuickSettings, 0, (int)(key - SDLK_F2)}, running);
-                } else if (key == SDLK_F5 || key == SDLK_F7) {
-                    act({key == SDLK_F5 ? MenuAction::SaveState : MenuAction::LoadState}, running);
+                } else if (const int bound = port_key(event.key.scancode); bound == bindings::Menu) {
+                    menu_toggle();
+                    update_cursor();
+                } else if (bound == bindings::SaveState || bound == bindings::LoadState) {
+                    act({bound == bindings::SaveState ? MenuAction::SaveState : MenuAction::LoadState}, running);
                 } else if (key == SDLK_F12) {
                     settings.crt.enabled = !settings.crt.enabled;
                     save_settings(settings);
@@ -7741,6 +7867,23 @@ int main(int argc, char** argv)
             save_settings(settings);
             menu_notice(tv_remote_help(), 10.0);
         }
+        if (crash_log::crashed_last_time())
+            menu_notice("The last run crashed: see Debug in the Menu", 10.0);
+        if (!crash_test.empty() && SDL_GetTicks() > 3000)
+            crash_log::crash_test(crash_test);
+        static bool info_set = false;
+        if (!info_set && !g_gpu_building) {         // (for a crash report: once it's known what draws)
+            info_set = true;
+            const std::string info = system_info(window, rom_is_us, settings);
+            crash_log::set_info(info);
+            std::printf("%s", info.c_str());
+        }
+        // (the log says where in the game a crash came)
+        if (static int logged_stage = 0; logged_stage != current_stage()) {
+            logged_stage = current_stage();
+            std::printf(logged_stage ? "Stage %d\n" : "Out of the stages\n", logged_stage);
+        }
+        static const bool crash_report = !crash_log::last_crash().empty();
         static std::string update_tag;
         if (update_tag.empty() && settings.check_for_updates && !(update_tag = update_available()).empty())
             menu_notice(("Update available! " + update_tag + " is out: see Game in the Menu").c_str(), 8.0);
@@ -7765,7 +7908,7 @@ int main(int argc, char** argv)
                         : hqx_on() ? "Texture packs don't show with an upscaler: set Upscaler to Off to see the pack."
                         : nullptr, &settings.smooth_animation, busy_corner,
                         &settings.clear_fm, &settings.clean_psg, &settings.low_pass, &settings.stage4_storm,
-                        settings.save_slot, g_slot_labels, g_slot_pictures, states_blocked()}),
+                        settings.save_slot, g_slot_labels, g_slot_pictures, states_blocked(), &settings.save_slots, crash_report}),
             running);
         // Save and Load (Game, F5, F7) between game frames. A save waits while co-op's ROM
         // image is still to be switched (at the top of the game's main loop), so the state
@@ -7794,6 +7937,7 @@ int main(int argc, char** argv)
             // The player's own settings, put back over the state's once it's in (as the menu
             // switches them in play).
             const bool wide = g_widescreen, swing = g_smooth_swing;
+            const uint32_t game = save_slots::game_id(g_bus);
             if (!read_state_file(state_path(slot), data)) {
                 std::snprintf(text, sizeof(text), "Slot %d is empty", slot);
             } else if (!load_machine(data, loaded, error)) {
@@ -7812,6 +7956,7 @@ int main(int argc, char** argv)
                     save_settings(settings);
                 }
                 g_coop.state_loaded(g_coop_rom);
+                save_slots::state_loaded(g_bus, game);
                 if (audio)
                     SDL_ClearAudioStream(audio);
                 if (music)
@@ -7829,10 +7974,15 @@ int main(int argc, char** argv)
         g_smooth_water = settings.smooth_water;
         g_smooth_glass = settings.smooth_glass;
         g_smooth_animation = settings.smooth_animation;
+        save_slots::g_on = save_slots_forced >= 0 ? save_slots_forced == 1 : settings.save_slots;
+        if (const char* notice = save_slots::notice())
+            menu_notice(notice, 4.0);
         g_storm = g_storm_forced >= 0 ? g_storm_forced == 1 : settings.stage4_storm;
         g_sound.clear_fm = settings.clear_fm;
         g_sound.clean_psg = settings.clean_psg;
         g_sound.low_pass = settings.low_pass;
+        apply_volume(settings);
+        touch_set_look({settings.touch_size, settings.touch_opacity, settings.touch_in, settings.touch_up});
         g_vdp.sprite_limit = !settings.remove_sprite_limit;
         if ((scrolling_smoothly() && !hqx_on()) != (g_scale > 1))
             set_smooth_scroll(scrolling_smoothly() && !hqx_on());
@@ -7863,10 +8013,12 @@ int main(int argc, char** argv)
                                  || touch_fast_forward();
         for (const auto& [first, last] : fast_forwards)  // --fast-forward works in a window too
             fast_forward_held |= pictures_shown >= first && pictures_shown <= last;
-        const bool was_fast_forwarding = fast_forwarding;
         fast_forwarding = fast_forward_held && !menu_open() && in_scene;
-        if (music && fast_forwarding != was_fast_forwarding)
-            SDL_SetAudioStreamGain(music, fast_forwarding ? 0.0f : 1.0f);
+        static float music_gain = 1.0f;             // the MD+ stream's
+        if (const float gain = fast_forwarding ? 0.0f : g_sound.music_gain; music && gain != music_gain) {
+            SDL_SetAudioStreamGain(music, gain);
+            music_gain = gain;
+        }
 #ifdef COI_TIMING_LOG
         const Uint64 timing_start = SDL_GetTicksNS();
         const Uint64 video_start = g_time_video, cpu_start = g_time_cpu, sound_start = g_time_sound;
@@ -7912,6 +8064,7 @@ int main(int argc, char** argv)
             g_overscan_wanted = settings.coop_camera && g_coop_rom && g_bus.ram[0xFC00];
             run_frame(pixels.data());
             frames_run++;            fps_run++;
+            stage_picture |= save_slots::picture_due();
             {
                 // Co-op Zoom: co-op level play, the setting on. The HUD's rows are the window
                 // plane's, from the line in VDP register 18 down (192 in play): not enlarged.
@@ -8008,6 +8161,24 @@ int main(int argc, char** argv)
                          settings.scanlines, settings.hqx);
             display.source_texture = 0;
             display.source_width = display.source_height = 0;
+        }
+        if (stage_picture && due > 0) {             // a save slot's picture of the stage (save_slots.h)
+            stage_picture = false;
+            std::vector<uint8_t> rgb;
+            int w = 0, h = 0;
+            if (save_slots::picture_due() && display.read_picture(rgb, w, h))
+                save_slots::store_picture(rgb.data(), w, h);
+        }
+        for (const save_slots::Shown& s : save_slots::shown(g_bus)) {   // the slot screens' pictures
+            static unsigned textures[save_slots::kSlots], versions[save_slots::kSlots];
+            const save_slots::Picture& p = save_slots::picture(s.slot);
+            if (!textures[s.slot] || versions[s.slot] != save_slots::picture_version(s.slot)) {
+                textures[s.slot] = display.rgb_texture(p.rgb.data(), p.width, p.height, textures[s.slot]);
+                versions[s.slot] = save_slots::picture_version(s.slot);
+            }
+            const float w = (float)g_out_width, h = (float)Vdp::kScreenHeight;
+            display.draw_over(textures[s.slot], p.width, p.height, ((g_out_width - kWidth) / 2 + s.x) / w, s.y / h,
+                              save_slots::kPictureWidth / w, save_slots::kPictureHeight / h);
         }
         if (picture_slot) {                         // a save's picture, without the menu over it
             save_slot_picture(display, picture_slot);
@@ -8135,6 +8306,13 @@ int main(int argc, char** argv)
         // (a little behind: no wait, so the next pictures catch up and the pace holds)
     }
 
+    if (audio)
+        SDL_PauseAudioDevice(audio_device);
+    // Destroying the contexts while the build's thread is in the driver crashes there (NVIDIA
+    // on Linux, Adreno), and waiting for it can take seconds. (On Android the activity goes
+    // with its process, back to what was there before.)
+    if (gpu_shader::abandon())
+        crash_log::end_process(0);
     menu_shutdown();
     gpu_vdp_report();
     if (g_gpu)
@@ -8148,9 +8326,11 @@ int main(int argc, char** argv)
         SDL_CloseAudioDevice(audio_device);
     for (SDL_Gamepad* pad : g_gamepads)
         SDL_CloseGamepad(pad);
-    gpu_shader::abandon();                          // (a build still running ends with the process)
     SDL_GL_DestroyContext(gl);
     SDL_DestroyWindow(window);
     SDL_Quit();
+#ifndef __ANDROID__
+    crash_log::end_process(0);                      // (threads may still be at work: a texture pack, the update check)
+#endif
     return 0;
 }

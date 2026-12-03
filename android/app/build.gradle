@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.saphiron86.coiport"
         minSdk = 24             // Android 7.0
         targetSdk = 37
-        versionCode = 9
-        versionName = "0.7.5-beta"
+        versionCode = 10
+        versionName = "0.8.0-beta"
         externalNativeBuild {
             cmake {
                 arguments "-DANDROID_STL=c++_shared",  // shared: Swappy's package requires it

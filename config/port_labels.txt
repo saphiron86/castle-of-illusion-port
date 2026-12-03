@@ -61,6 +61,11 @@
 0D1136 HardcoreStart label
 0D114C HardcoreLevel label
 0D1184 HardcoreTryItem label
+0D1812 SaveOptions label
+0D18AE SaveGreys label
+0D18CE SaveFrame label
+0D190A SaveDraw label
+0D193C SaveCursor label
 0D2042 CoopHurts2Replay label
 0D20F6 CoopExitPower label
 0D2112 CoopStandClear label
@@ -138,6 +143,7 @@
 0D3968 CoopOrbsGone label
 0D398C CoopOrbTiles label
 0D39CE CoopSparkleD1 label
+FF8000 SaveMap data
 FF9820 FollowWindow data
 FFD000 ObjectsStart data
 FFDC00 MickeySlot data
@@ -163,6 +169,7 @@ FFF41E OptionRow data
 FFF446 MickeyFlashing data
 FFF451 BossDefeated data
 FFF780 Palette data
+FFF7E0 SaveGrey data
 FFF800 PaletteTarget data
 FFFA80 CameraA data
 FFFA84 CameraA_X data
@@ -245,3 +252,6 @@ FFFF37 CoopSettled data
 FFFF38 P2Leaving data
 FFFF40 Continues data
 FFFF42 StageIndex data
+FFFF50 SaveScreen data
+FFFF53 SaveDirty data
+FFFF54 SaveCursorY data

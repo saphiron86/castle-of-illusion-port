@@ -26,7 +26,7 @@ A second player can join the game at any time during a level and play a second M
 | Controller | any controller Player 2 isn't using | the controller Player 2 joined with |
 | Bubble (controller) | Y | Y |
 
-Any mix of keyboard and controllers works. Two players on the same keyboard isn't recommended: many keyboards can't register that many keys held at once.
+These are the defaults: Game > Controls... in the menu changes them ([Settings](settings.md)). Any mix of keyboard and controllers works. Two players on the same keyboard isn't recommended: many keyboards can't register that many keys held at once.
 
 ## How it plays
 

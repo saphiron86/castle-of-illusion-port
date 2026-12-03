@@ -28,11 +28,12 @@ void Psg::write(uint8_t value)
     }
 }
 
+// Attenuation in 2 dB steps; 15 is silent.
+static const int16_t kLevels[16] = {2000, 1589, 1262, 1002, 796, 632, 502, 399,
+                                    317, 252, 200, 159, 126, 100, 79, 0};
+
 int32_t Psg::tick()
 {
-    // Attenuation in 2 dB steps; 15 is silent.
-    static const int16_t kLevels[16] = {2000, 1589, 1262, 1002, 796, 632, 502, 399,
-                                        317, 252, 200, 159, 126, 100, 79, 0};
     for (int ch = 0; ch < 3; ch++) {
         if (--counter[ch] <= 0) {
             counter[ch] = std::max<int>(tone[ch], 1);
@@ -117,7 +118,6 @@ struct CleanFilter {
 
 int16_t Psg::sample_clean(double steps)
 {
-    static const CleanFilter filter;
     phase += steps;
     int ticks = (int)phase;
     phase -= ticks;
@@ -125,13 +125,43 @@ int16_t Psg::sample_clean(double steps)
         history[head] = (float)tick();
         head = (head + 1) % kHistory;
     }
+    return (int16_t)std::clamp((int)std::lround(clean_output()), -32768, 32767);
+}
+
+float Psg::clean_output() const
+{
+    static const CleanFilter filter;
     // The output sample sits `phase` of a tick after the newest tick, and the filter is
     // centred half the history before it (a delay of about 0.14 ms).
     const float* w = filter.w[std::min((int)(phase * kPhases), kPhases - 1)];
     float sum = 0;
     for (int j = 0; j < kHistory; j++)
         sum += w[j] * history[(head + j) % kHistory];
-    return (int16_t)std::clamp((int)std::lround(sum), -32768, 32767);
+    return sum;
+}
+
+double Psg::sample_gains(double steps, const float gain[4], bool clean)
+{
+    phase += steps;
+    int ticks = (int)phase;
+    phase -= ticks;
+    if (!clean)
+        ticks = std::max(ticks, 1);                 // (as sample)
+    double sum = 0;
+    for (int t = 0; t < ticks; t++) {
+        tick();
+        double v = 0;
+        for (int ch = 0; ch < 4; ch++) {
+            const bool high = ch < 3 ? output[ch] : (lfsr & 1) != 0;
+            v += gain[ch] * (high ? kLevels[volume[ch]] : -kLevels[volume[ch]]);
+        }
+        sum += v;
+        if (clean) {
+            history[head] = (float)v;
+            head = (head + 1) % kHistory;
+        }
+    }
+    return clean ? clean_output() : sum / ticks;
 }
 
 void Psg::save_state(StateWriter& w) const
