@@ -10,7 +10,7 @@
 // Z80, YM2612 and mixing
 // ---------------------------------------------------------------------------
 
-Sound::Sound(Bus& bus) : bus(bus), ym(*this)
+Sound::Sound(Bus& bus) : voices(bus), bus(bus), ym(*this)
 {
     z80_cycles_per_sample = kYmClocksPerSample * kZ80Clock / kYmClock;
     ym.reset();
@@ -28,24 +28,14 @@ void Sound::power_on()
     z80_budget = 0;
     dc_in[0] = dc_in[1] = dc_out[0] = dc_out[1] = 0;
     lp[0] = lp[1] = 0;
+    part_filters_fresh = true;
+    limit = 1;
+    voices.driver_started();
 }
 
 void Sound::save_state(StateWriter& w)
 {
-    w.put<uint64_t>(cpu.cyc);
-    for (uint16_t v : {cpu.pc, cpu.sp, cpu.ix, cpu.iy, cpu.mem_ptr})
-        w.put(v);
-    for (uint8_t v : {cpu.a, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l, cpu.a_, cpu.b_, cpu.c_, cpu.d_, cpu.e_, cpu.h_,
-                      cpu.l_, cpu.f_, cpu.i, cpu.r})
-        w.put(v);
-    for (bool v : {(bool)cpu.sf, (bool)cpu.zf, (bool)cpu.yf, (bool)cpu.hf, (bool)cpu.xf, (bool)cpu.pf, (bool)cpu.nf,
-                   (bool)cpu.cf})
-        w.put(v);
-    w.put(cpu.iff_delay);
-    w.put(cpu.interrupt_mode);
-    w.put(cpu.int_data);
-    for (bool v : {(bool)cpu.iff1, (bool)cpu.iff2, (bool)cpu.halted, (bool)cpu.int_pending, (bool)cpu.nmi_pending})
-        w.put(v);
+    save_z80(w, cpu);
     std::vector<uint8_t> chip;
     ymfm::ymfm_saved_state saved(chip, true);
     ym.save_restore(saved);
@@ -60,6 +50,10 @@ void Sound::save_state(StateWriter& w)
     w.put_array(dc_in);
     w.put_array(dc_out);
     w.put_array(lp);
+    if (voices.any() || limit != 1) {               // (else nothing: as states were before the voices)
+        w.put(limit);
+        voices.save_state(w);
+    }
 }
 
 bool Sound::load_state(StateReader& r)
@@ -70,19 +64,7 @@ bool Sound::load_state(StateReader& r)
     cpu.port_in = z80_in;
     cpu.port_out = z80_out;
     cpu.userdata = this;
-    cpu.cyc = (unsigned long)r.get<uint64_t>();
-    for (uint16_t* v : {&cpu.pc, &cpu.sp, &cpu.ix, &cpu.iy, &cpu.mem_ptr})
-        r.get(*v);
-    for (uint8_t* v : {&cpu.a, &cpu.b, &cpu.c, &cpu.d, &cpu.e, &cpu.h, &cpu.l, &cpu.a_, &cpu.b_, &cpu.c_, &cpu.d_, &cpu.e_,
-                       &cpu.h_, &cpu.l_, &cpu.f_, &cpu.i, &cpu.r})
-        r.get(*v);
-    cpu.sf = r.get<bool>(), cpu.zf = r.get<bool>(), cpu.yf = r.get<bool>(), cpu.hf = r.get<bool>();
-    cpu.xf = r.get<bool>(), cpu.pf = r.get<bool>(), cpu.nf = r.get<bool>(), cpu.cf = r.get<bool>();
-    r.get(cpu.iff_delay);
-    r.get(cpu.interrupt_mode);
-    r.get(cpu.int_data);
-    cpu.iff1 = r.get<bool>(), cpu.iff2 = r.get<bool>(), cpu.halted = r.get<bool>();
-    cpu.int_pending = r.get<bool>(), cpu.nmi_pending = r.get<bool>();
+    load_z80(r, cpu);
     const uint32_t size = r.get<uint32_t>();
     if (!r.ok() || size > r.left())
         return false;
@@ -99,6 +81,12 @@ bool Sound::load_state(StateReader& r)
     r.get_array(dc_in);
     r.get_array(dc_out);
     r.get_array(lp);
+    limit = 1;
+    voices.driver_started();
+    if (r.left()) {
+        r.get(limit);
+        return voices.load_state(r) && r.ok();
+    }
     return r.ok();
 }
 
@@ -145,6 +133,52 @@ void Opn2::generate_sample(double out[2], const double gain[6])
     out[1] *= scale;
 }
 
+void Opn2::generate_split(double music[2], double effects[3], const bool effect[6])
+{
+    m_fm.clock(fm_engine::ALL_CHANNELS);
+    music[0] = music[1] = effects[0] = effects[1] = effects[2] = 0;
+    const double silent = ladder ? dac_discontinuity(0) : 0;
+    for (int channel = 0; channel < 6; channel++) {
+        output_data sample;
+        sample.clear();
+        if (channel == 5 && m_dac_enable) {
+            const int32_t dacval = int16_t(m_dac_data << 7) >> 7;
+            sample.data[0] = m_fm.regs().ch_output_0(0x102) ? dacval : 0;
+            sample.data[1] = m_fm.regs().ch_output_1(0x102) ? dacval : 0;
+        } else {
+            m_fm.output(sample, 5, 256, 1 << channel);
+        }
+        const bool panned = sample.data[0] != sample.data[1];
+        for (int c = 0; c < 2; c++) {
+            const double v = ladder ? dac_discontinuity(sample.data[c]) : sample.data[c];
+            if (!effect[channel]) {
+                music[c] += v;
+                continue;
+            }
+            music[c] += silent;
+            if (panned)
+                effects[c] += v - silent;
+            else if (c == 0)
+                effects[2] += v - silent;
+        }
+    }
+    const double scale = ladder ? 128.0 * 64 / (6 * 65) : 128.0 / 6;
+    for (int c = 0; c < 2; c++)
+        music[c] *= scale;
+    for (int c = 0; c < 3; c++)
+        effects[c] *= scale;
+}
+
+void Opn2::generate_fm3(double out[2])
+{
+    m_fm.clock(1 << 2);
+    output_data sample;
+    m_fm.output(sample.clear(), 5, 256, 1 << 2);
+    for (int c = 0; c < 2; c++)
+        out[c] = ladder ? (dac_discontinuity(sample.data[c]) - dac_discontinuity(0)) * (128.0 * 64 / (6 * 65))
+                        : sample.data[c] * (128.0 / 6);
+}
+
 // Which channels the driver's effects play on: its effect tracks (Z80 $1E20, 8 of $30 bytes:
 // two for the $C7-$CF effects, then FM 3-6 and PSG 1-3) are playing while bit 7 of their first
 // byte is set; the second is the channel ($02, $04-$06: FM 3-6; $80, $A0, $C0: PSG). PSG 3's
@@ -177,7 +211,7 @@ void Sound::update_owners()
 void Sound::set_reset(bool held)
 {
     if (held && !reset_held) {
-        // nothing to do until the line is released
+        voices.clear();
     } else if (!held && reset_held) {
         z80_init(&cpu);
         cpu.read_byte = z80_read;
@@ -188,6 +222,8 @@ void Sound::set_reset(bool held)
         ym.reset();                                 // the Z80 reset line also resets the YM2612
         timer_clocks[0] = timer_clocks[1] = -1;
     }
+    if (!held && reset_held)
+        voices.driver_started();
     reset_held = held;
 }
 
@@ -209,8 +245,15 @@ void Sound::run(double z80_cycles, std::vector<int16_t>& out)
             // cyc is 32 bits on Windows and wraps after about 20 minutes, so compare the
             // difference rather than the values, or the Z80 stops for good at the wrap.
             unsigned long target = cpu.cyc + (unsigned long)z80_cycles_per_sample;
-            while ((long)(cpu.cyc - target) < 0)
-                z80_step(&cpu);
+            if (voices.any()) {
+                while ((long)(cpu.cyc - target) < 0) {
+                    voices.watch(cpu);
+                    z80_step(&cpu);
+                }
+            } else {
+                while ((long)(cpu.cyc - target) < 0)
+                    z80_step(&cpu);
+            }
         }
 
         // Advance the YM2612 timers by one sample (144 clocks).
@@ -230,7 +273,22 @@ void Sound::run(double z80_cycles, std::vector<int16_t>& out)
 
         ym.ladder = !clear_fm;
         double chips[2];                            // both chips together
-        if (music_gain == 1.0f && effects_gain == 1.0f) {
+        double part[kParts];
+        if (apart) {
+            update_owners();
+            ym.generate_split(part, part + 2, fm_effect);
+            double music, effects;
+            psg.sample_split(psg_steps_per_sample, psg_effect, clean_psg, music, effects);
+            part[4] += effects;
+            for (int c = 0; c < 2; c++)
+                part[c] = (part[c] + music) * music_gain;
+            for (int c = 2; c < kParts; c++)
+                part[c] *= effects_gain;
+            if (voices.any())
+                voices.sample(part + 2, effects_gain, !clear_fm, clean_psg, psg_steps_per_sample, &part[4]);
+            for (int c = 0; c < 2; c++)
+                chips[c] = part[c] + part[2 + c] + part[4];
+        } else if (music_gain == 1.0f && effects_gain == 1.0f) {
             ymfm::ym2612::output_data ym_out;
             ym.generate_sample(&ym_out);
             const int32_t psg_out = clean_psg ? psg.sample_clean(psg_steps_per_sample) : psg.sample(psg_steps_per_sample);
@@ -249,6 +307,9 @@ void Sound::run(double z80_cycles, std::vector<int16_t>& out)
             chips[0] += psg_out;
             chips[1] += psg_out;
         }
+        const bool with_voices = voices.any();
+        if (with_voices && !apart)
+            voices.sample(chips, effects_gain, !clear_fm, clean_psg, psg_steps_per_sample);
         // Model 1 Low-Pass: first order at 3390 Hz (BlastEm's default for a Model 1).
         static const double kLowPass = 1.0 - std::exp(-2.0 * 3.14159265358979 * 3390.0 / (kYmClock / kYmClocksPerSample));
         for (int c = 0; c < 2; c++) {
@@ -257,8 +318,36 @@ void Sound::run(double z80_cycles, std::vector<int16_t>& out)
             dc_out[c] = in - dc_in[c] + 0.9994 * dc_out[c];
             dc_in[c] = in;
             lp[c] += kLowPass * (dc_out[c] - lp[c]);
-            out.push_back((int16_t)std::clamp((int)(low_pass ? lp[c] : dc_out[c]), -32768, 32767));
+            chips[c] = low_pass ? lp[c] : dc_out[c];
         }
+        if (apart) {
+            for (int p = 0; p < kParts; p++) {      // the same filters for each
+                Part& f = part_filters[p];
+                if (part_filters_fresh)
+                    f = {part[p], 0, 0};
+                f.dc_out = part[p] - f.dc_in + 0.9994 * f.dc_out;
+                f.dc_in = part[p];
+                f.lp += kLowPass * (f.dc_out - f.lp);
+                parts.push_back((float)(low_pass ? f.lp : f.dc_out));
+            }
+            part_filters_fresh = false;
+        } else {
+            part_filters_fresh = true;
+        }
+        // Many voices together could clip: then the whole mix dips, and comes back over 150 ms.
+        if (with_voices || limit != 1) {
+            constexpr double kCeiling = 32000;
+            static const double kRelease = 1.0 - std::exp(-1.0 / (0.150 * kYmClock / kYmClocksPerSample));
+            limit += (1.0 - limit) * kRelease;
+            if (limit > 0.9999)
+                limit = 1;
+            const double peak = std::max(std::abs(chips[0]), std::abs(chips[1]));
+            if (peak * limit > kCeiling)
+                limit = kCeiling / peak;
+            lowest_limit = std::min(lowest_limit, limit);
+        }
+        for (int c = 0; c < 2; c++)
+            out.push_back((int16_t)std::clamp((int)(chips[c] * limit), -32768, 32767));
     }
 }
 

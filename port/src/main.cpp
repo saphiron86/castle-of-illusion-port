@@ -29,7 +29,7 @@
 //   --clean-edge-width W  start with cleanEdge's line width at W (0.45-1.14)
 // Menu settings are remembered between runs (settings.cpp); the options above apply to
 // this run only. Headless runs ignore the saved settings.
-// While running: F1 opens the menu, F11 or Alt+Enter toggles fullscreen, F12 the CRT shader,
+// While running: F1 opens the menu, F11 or Alt+Enter toggles fullscreen, F12 takes a screenshot,
 // Ctrl+R resets, F5 saves a state and F7 loads it (Game > Save Slot), F2/F3/F4 pick the Quick
 // Settings (Enhanced, Vanilla, Custom); holding
 // Backspace (or a controller's Y) fast-forwards the story scenes 4x (kFastForward).
@@ -54,9 +54,16 @@
 //   does (for timing, and with --gpu-vdp-check to check them; that with --interp-back draws 3);
 //   --layers  (headless) with --hqx and Smooth Scrolling, draw the layers a window would (for
 //   timing; --gpu-vdp does it by itself)
+//   --color-vision MODE  Color Vision Deficiency for this run: off, protanopia, deuteranopia or tritanopia;
+//                --color-vision-strength PERCENT (default 100) (color_vision.h)
+//   --rumble-log FILE  write each rumble event's game frame, players and strength (rumble.h)
 //   --state-hash FILE  (headless) write each game frame's number, picture and machine hash
 //   --save-state-at N FILE  (headless) save a state as game frame N ends
 //   --load-state FILE  (headless) start from a save state; game frames count on from its own
+//   --clear-cheats  with --load-state: the state's cheats off (it keeps those it was saved with)
+//   --cheats-off-at N  every cheat off from game frame N (headless or in a window)
+//   --capture-every FIRST LAST DIR  (window) every picture shown from game frame FIRST to LAST into DIR
+//                (pNNNNNN_fFRAME.ppm), then quit: the in-between pictures too
 //   --save-slots the save slots' screens and saving (save_slots.h), off otherwise in headless
 //                runs and with --stage or --go-to-stage; --no-save-slots: off for this run;
 //   --saves DIR  keep their saves in DIR instead of the settings folder's saves/
@@ -77,6 +84,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #ifdef __ANDROID__
+#include "android_audio.h"
 #include "android_pacing.h"
 #include "android_mdplus.h"
 #include "android_rom.h"
@@ -116,11 +124,14 @@
 #include <string>
 #include <vector>
 
+#include "achievements.h"
 #include "bindings.h"
+#include "rumble.h"
 #include "save_slots.h"
 #include "boss_rush.h"
 #include "bus.h"
 #include "cheats.h"
+#include "color_vision.h"
 #include "controls_menu.h"
 #include "display.h"
 #include "fade.h"
@@ -129,6 +140,7 @@
 #include "interp.h"
 #include "smooth_animation.h"
 #include "storm.h"
+#include "surround.h"
 #include "mdplus.h"
 #include "menu.h"
 #include "update_check.h"
@@ -147,6 +159,9 @@ constexpr bool kEscapeIsBack = false;
 #include "rom_family.h"
 #include "settings.h"
 #include "smooth_scroll.h"
+#include "screenshot.h"
+#include "rewind.h"
+#include "time_attack.h"
 #include "smooth_swing.h"
 #include "sound.h"
 #include "stages.h"
@@ -256,6 +271,7 @@ bool is_cutscene_state(const uint8_t* ram)
 
 bool g_widescreen = true;
 bool g_coop_rom = false;                            // the image has co-op's patches (Player 2 joined)
+bool g_ta_rom = false;                              // the image has Time Attack's (its screens, a run, a replay)
 bool g_easy_bounce = false;
 bool g_clean_rock_edges = true;                     // Enhancements > Graphics > Clean Rock Edges
 bool g_smooth_fades = true;                         // Enhancements > Graphics > Smooth Fades (fade.cpp)
@@ -336,6 +352,7 @@ Bus g_bus;
 Vdp g_vdp(g_bus);
 Sound g_sound(g_bus);
 std::vector<int16_t> g_audio;                       // interleaved stereo samples for the current frame
+std::vector<float> g_thunder;                       // the same frame's thunder alone (empty: none)
 int g_irq_pending = 0;                              // bit n = interrupt level n pending
 // The CPU's interrupt input, as Musashi's m68k_set_irq keeps it (CPU_INT_LEVEL, nmi_pending):
 // the level, and a non-maskable one (a change to level 7) waiting to be taken. Translated code
@@ -1238,8 +1255,8 @@ bool flow_colours(std::vector<uint32_t>& out, double back)
                 rgb[ch] = a[3] > 0 ? a[ch] / a[3] : (t < 0.5 ? now : next)[run.values[y]][ch];
             const size_t at = (size_t)((run.y + y) % g_flow_plane_h) * g_flow_plane_w + run.x;
             set.push_back(at);
-            out[at] = 0xFF000000u | (uint32_t)std::lround(rgb[0]) << 16 | (uint32_t)std::lround(rgb[1]) << 8
-                      | (uint32_t)std::lround(rgb[2]);
+            out[at] = color_vision::shown(0xFF000000u | (uint32_t)std::lround(rgb[0]) << 16
+                                        | (uint32_t)std::lround(rgb[1]) << 8 | (uint32_t)std::lround(rgb[2]));
         }
     }
     return true;
@@ -1331,9 +1348,9 @@ uint32_t shown_rgb(int i)
 {
     const uint16_t c = g_vdp.cram[i & 63];
     if (g_vdp.palette && g_vdp.palette->source[i & 63] == c)
-        return g_vdp.palette->rgb[i & 63] & 0xFFFFFF;
+        return color_vision::shown(g_vdp.palette->rgb[i & 63]) & 0xFFFFFF;
     auto scale = [](int v) { return (uint32_t)(v * 255 / 7); };
-    return scale((c >> 1) & 7) << 16 | scale((c >> 5) & 7) << 8 | scale((c >> 9) & 7);
+    return color_vision::shown(scale((c >> 1) & 7) << 16 | scale((c >> 5) & 7) << 8 | scale((c >> 9) & 7));
 }
 
 // Matches each column of `spout.pose` with the same column of its mirror image.
@@ -2509,9 +2526,31 @@ void refill_planes_if_due()
         if (i && (g_bus.ram[0x9800] & 1))
             continue;                               // plane B holds a fixed picture, never streamed
         const int now = word(camera + 4) >> 4, then = g_plane_refill.old_x[i] >> 4;
-        for (int block = now - 7; block <= now + 24; block++)
-            if (block < then - 7 || block > then + 23)
+        const int back = g_coop_rom ? 5 : 7;        // (co-op's image keeps X/16 - 5 to + 26)
+        for (int block = now - back; block <= now + 31 - back; block++)
+            if (block < then - back || block > then + 30 - back)
                 write_block_column(camera, i ? 0xE000 : 0xC000, block);
+    }
+}
+
+// Co-op's image keeps the planes' block columns from X/16 - 5 to X/16 + 26, the game's own
+// from - 7 to + 24 (boss_rush.cpp's co-op patches). Run right after the image is switched
+// (at the top of the main loop): the two blocks the new image expects and the old one never
+// loaded are written into the plane columns of the two it drops. Elsewhere than in a level
+// the next one's FillPlanes fills the planes the new way.
+void coop_ring_switched(bool coop)
+{
+    const uint16_t state = g_bus.ram[0xF300] << 8 | g_bus.ram[0xF301];
+    if (state != 0x0C && state != 0x0E)
+        return;
+    for (int i = 0; i < 2; i++) {
+        const uint32_t camera = i ? 0xFAC0 : 0xFA80;
+        if (i && (g_bus.ram[0x9800] & 1))
+            continue;                               // plane B holds a fixed picture, never streamed
+        const int k = (int16_t)(g_bus.ram[camera + 4] << 8 | g_bus.ram[camera + 5]) >> 4;
+        const int first = coop ? k + 25 : k - 7;
+        for (int block = first; block <= first + 1; block++)
+            write_block_column(camera, i ? 0xE000 : 0xC000, block);
     }
 }
 
@@ -3024,8 +3063,17 @@ void gpu_vdp_stop()
     g_gpu_frame = false;
 }
 
+// Rewind (rewind.h): frames run again to rebuild a past one are not drawn, felt or heard.
+bool g_draw_off = false;
+int g_rom_builds = 0;                               // build_rom's calls (a new image: Rewind starts again)
+
+bool g_rewind_showing = false;                       // Rewind runs a past frame to show it
+
+void coop_airborne_sample();
+
 void run_frame(uint32_t* pixels)
 {
+    save_slots::g_quiet = g_draw_off || g_rewind_showing;   // (past frames again: no saving)
     if (g_gpu_stop_wanted) {                        // (the menu's GPU Renderer, switched off)
         gpu_vdp_stop();
         g_gpu_stop_wanted = false;
@@ -3035,6 +3083,7 @@ void run_frame(uint32_t* pixels)
 #endif
     refill_planes_if_due();
     g_audio.clear();
+    g_sound.parts.clear();
     g_vdp.start_frame();
     const uint16_t state = g_bus.ram[0xF300] << 8 | g_bus.ram[0xF301];
     const int stage_index = g_bus.ram[0xFF42] << 8 | g_bus.ram[0xFF43];
@@ -3156,11 +3205,12 @@ void run_frame(uint32_t* pixels)
             g_b_sprite_tiles.push_back((g_bus.ram[obj + 4] << 8 | g_bus.ram[obj + 5]) & 0x67FF);
     }
     g_scroll_smoother.begin_frame();
-    if (g_interp_capture)
+    const bool interp_capture = g_interp_capture && !g_draw_off;
+    if (interp_capture)
         g_interp.begin_frame(wide);
     if (g_scale > 1 || g_layered)                   // for sprites moving with the background camera
         g_vdp.sub_sprites_b = g_scroll_smoother.camera(-(g_bus.ram[0xFAC4] << 8 | g_bus.ram[0xFAC5]), kSubpixels);
-    if (g_interp_capture && (g_scale > 1 || g_layered))   // for level sprites between frames
+    if (interp_capture && (g_scale > 1 || g_layered))   // for level sprites between frames
         g_scroll_smoother.camera_a(-(g_bus.ram[0xFA84] << 8 | g_bus.ram[0xFA85]));
     if (g_tile_dump)
         g_tile_dump->frame(g_vdp);
@@ -3168,7 +3218,7 @@ void run_frame(uint32_t* pixels)
     smooth_animation::update(g_vdp, g_interp, g_bus.ram, g_bus.rom.data(), g_bus.rom.size(), g_smooth_animation && g_gpu);
     g_gpu_frame = g_gpu && gpu_vdp_plain();
     g_gpu_wide = wide;
-    if (g_gpu) {
+    if (g_gpu && !g_draw_off) {
         g_gpu->strips = g_gpu_between->strips = g_strip_rule != StripRule::None;
         // An art pack's frame: the flat picture at GpuVdp::kHdScale texels a game pixel each way.
         // Smooth Animation without a pack: the same size while a turned object shows.
@@ -3184,14 +3234,17 @@ void run_frame(uint32_t* pixels)
     g_gpu_all_frames += g_gpu != nullptr;
     for (int line = 0; line < kLines; line++) {
         g_vdp.set_line(line);
-        if (line < Vdp::kScreenHeight)
+        if (line < Vdp::kScreenHeight && !g_draw_off)
         {
-            if (g_interp_capture)
+            if (interp_capture)
                 g_interp.capture_line(g_vdp, line);
             TIMED(g_time_video, video_line(line, pixels, wide));
         }
         if (line == Vdp::kScreenHeight) {
+            if (!g_draw_off)
+                rumble::frame(g_bus);
             g_vdp.set_vblank(true);
+            coop_airborne_sample();                 // (Easy Bounce Attack's take-offs in co-op)
             if (g_vdp.vint_enabled())
                 raise_irq(6);
             g_sound.raise_irq();                    // the Z80 interrupt is held for about one line
@@ -3216,8 +3269,9 @@ void run_frame(uint32_t* pixels)
 #endif
         TIMED(g_time_sound, g_sound.run(kZ80CyclesPerLine, g_audio));
     }
-    TIMED(g_time_video, finish_render_batch());     // (the worker threads' rows)
-    storm::mix(g_audio, g_sound.sample_rate(), g_sound.effects_gain);   // Weather - Stage 4's thunder
+    if (!g_draw_off)
+        TIMED(g_time_video, finish_render_batch()); // (the worker threads' rows)
+    storm::mix(g_audio, g_sound.sample_rate(), g_sound.effects_gain, g_sound.apart ? &g_thunder : nullptr);   // Weather - Stage 4's thunder
 }
 
 // Weather - Stage 4: the rain over the picture the GPU drew (`back`: a picture between frames).
@@ -3269,10 +3323,37 @@ bool finale_white()
 // landing (falling off a ledge doesn't set it). Where the stage swaps Up and Down (bit 0 of
 // $FFF441, handled by $00CE3C), the tap is Up, which the game then reads as Down.
 bool g_was_airborne = false;                        // (at the last frame's start; save states keep it)
+bool g_was_airborne2 = true;                        // Player 2's (co-op); true after a load: no tap then
+
+// In co-op the players' flags are read at the vertical blank instead (coop_airborne_sample),
+// where both players' turns are over and nothing is swapped. At a frame's start Player 2's
+// turn (or an object's run for him) may be under way, and his state is swapped in before
+// P2Running ($FFFC04) is set and out after it is cleared (coop.asm), so a frame that started
+// there took one player's take-off for the other's: Player 2 standing crouched for a frame
+// while Player 1 jumped (the user's stage 6 report). One game frame later than solo's tap,
+// still in the air. Solo play reads $F406 at the frame's start, as before.
+bool g_coop_air1 = false, g_coop_air2 = true;
+
+// Player 2 in a level (co-op): the flags come from the vertical blank's sample (his $F406 is in
+// his saved state then: P2State $FFFC10, CoopSwapList's order, +110).
+bool coop_in_level()
+{
+    return g_coop_rom && g_bus.ram[0xFC00];
+}
+
+// At the vertical blank (run_frame): each player's take-off flag, unless a frame running late
+// is in Player 2's turn (then the last ones stand).
+void coop_airborne_sample()
+{
+    if (!coop_in_level() || g_bus.ram[0xFC04])
+        return;
+    g_coop_air1 = g_bus.ram[0xF406] & 1;
+    g_coop_air2 = g_bus.ram[0xFC7E] & 1;
+}
 
 uint8_t easy_bounce_buttons()
 {
-    const bool airborne = g_bus.ram[0xF406] & 1;
+    const bool airborne = coop_in_level() ? g_coop_air1 : g_bus.ram[0xF406] & 1;
     const bool took_off = airborne && !g_was_airborne;
     g_was_airborne = airborne;
     const bool playing = (g_bus.ram[0xF300] << 8 | g_bus.ram[0xF301]) == 0x0E && !g_bus.ram[0xF40A];
@@ -3281,10 +3362,31 @@ uint8_t easy_bounce_buttons()
     return (g_bus.ram[0xF441] & 1) ? BTN_UP : BTN_DOWN;
 }
 
+// ... and Player 2's, for his buttons at $FFFFFF30 (co-op): it only ever went to Player 1's, so
+// Player 2's jumps were never bounce attacks (the user's report). Once a frame, while he is in
+// the level (P2Active $FFFC00) and playing (CoopStatus $FFFD69 = 0).
+uint8_t easy_bounce_buttons2()
+{
+    if (!g_coop_rom || !g_bus.ram[0xFC00]) {
+        g_was_airborne2 = true;
+        return 0;
+    }
+    const bool airborne = g_coop_air2;
+    const bool took_off = airborne && !g_was_airborne2;
+    g_was_airborne2 = airborne;
+    const bool playing = (g_bus.ram[0xF300] << 8 | g_bus.ram[0xF301]) == 0x0E && !g_bus.ram[0xF40A]
+                         && g_bus.ram[0xFD69] == 0;
+    if (!g_easy_bounce || !took_off || !playing)
+        return 0;
+    return (g_bus.ram[0xF441] & 1) ? BTN_UP : BTN_DOWN;
+}
+
 // Power-on reset of the whole console, as when switching it off and on again.
 void power_on()
 {
+    time_attack::reset();
     g_mdplus.stop();
+    rumble::reset();
     g_bus.power_on();
     g_vdp.power_on();
     g_fade.reset();
@@ -3330,7 +3432,7 @@ void retune_camera_limits(bool wide)
 // stderr (the image running; not the ones translated ahead).
 RomSettings current_rom_settings()
 {
-    return {g_widescreen, g_smooth_swing, g_cheats, g_coop_rom};
+    return {g_widescreen, g_smooth_swing, g_cheats, g_coop_rom, g_ta_rom};
 }
 
 std::vector<uint8_t> make_rom(const RomSettings& s, bool report)
@@ -3648,6 +3750,7 @@ void native_poll()
 // blocks the moved cameras need are refilled once they have moved (refill_planes_if_due).
 void build_rom()
 {
+    g_rom_builds++;
     g_bus.rom = make_rom(current_rom_settings(), true);
 #ifdef COI_NATIVE
     g_rom_hash_known = false;
@@ -3693,7 +3796,13 @@ void set_smooth_swing(bool on)
     build_rom();
 }
 
-void write_wav(const char* path, const std::vector<int16_t>& samples, int rate)
+// The frame's sound in surround, from its parts.
+void mix_surround(Surround& surround, std::vector<int16_t>& out)
+{
+    surround.mix(g_sound.parts.data(), g_thunder.empty() ? nullptr : g_thunder.data(), g_sound.parts.size() / Surround::kParts, out);
+}
+
+void write_wav(const char* path, const std::vector<int16_t>& samples, int rate, int channels = 2)
 {
     FILE* f = std::fopen(path, "wb");
     if (!f)
@@ -3702,7 +3811,7 @@ void write_wav(const char* path, const std::vector<int16_t>& samples, int rate)
     auto u16 = [f](uint16_t v) { std::fwrite(&v, 2, 1, f); };
     uint32_t bytes = (uint32_t)(samples.size() * 2);
     std::fwrite("RIFF", 1, 4, f); u32(36 + bytes); std::fwrite("WAVEfmt ", 1, 8, f);
-    u32(16); u16(1); u16(2); u32(rate); u32(rate * 4); u16(4); u16(16);
+    u32(16); u16(1); u16((uint16_t)channels); u32(rate); u32(rate * channels * 2); u16((uint16_t)(channels * 2)); u16(16);
     std::fwrite("data", 1, 4, f); u32(bytes);
     std::fwrite(samples.data(), 2, samples.size(), f);
     std::fclose(f);
@@ -3901,6 +4010,27 @@ bool gamepad_fast_forward()
 bool keyboard_fast_forward()
 {
     return bindings::key_held(bindings::g_bindings.at(bindings::Keyboard, 0, bindings::FastForward));
+}
+
+// Rewind's (rewind.h): R and a controller's Left Trigger, unless rebound.
+bool gamepad_rewind()
+{
+    for (SDL_Gamepad* pad : g_gamepads)
+        if (bindings::pad_held(pad, bindings::g_bindings.at(bindings::Pad, 0, bindings::Rewind)))
+            return true;
+    return false;
+}
+
+// A Rewind key pressed with Ctrl or Alt (Ctrl+R resets) isn't Rewind until it's let go.
+bool keyboard_rewind()
+{
+    static bool shortcut = false;
+    const bool held = bindings::key_held(bindings::g_bindings.at(bindings::Keyboard, 0, bindings::Rewind));
+    if (!held)
+        shortcut = false;
+    else if (SDL_GetModState() & (SDL_KMOD_CTRL | SDL_KMOD_ALT))
+        shortcut = true;
+    return held && !shortcut;
 }
 
 }  // namespace
@@ -5689,7 +5819,8 @@ int genesis_int_ack(int level)
 // The file: "COISTATE", the format version, a hash of the player's cartridge (and of the MD+
 // pack's ROM when MD+ was on), the stage, GameState, the game frame and the time it was
 // saved, then each part as a tagged section with its size. A state from another ROM, another
-// format or with a part of the wrong size is refused with a message, and nothing changes.
+// format or with a part of the wrong size is refused with a message, and nothing changes. So is
+// one saved in co-op by a build whose own 68000 code differs (its COOP section).
 namespace {
 constexpr char kStateMagic[8] = {'C', 'O', 'I', 'S', 'T', 'A', 'T', 'E'};
 constexpr uint32_t kStateVersion = 1;
@@ -5867,6 +5998,10 @@ std::vector<uint8_t> save_machine(int frame)
         s.put<int32_t>(m.fade_frames);
         s.put<int32_t>(m.fade_left);
     });
+    // In co-op the 68000 is nearly always in the port's own code at the end of a frame, and the
+    // stack holds its addresses: only a build with the same code can go on from there.
+    if (g_coop_rom)
+        section(w, "COOP", [](StateWriter& s) { s.put(port_code_hash()); });
     return std::move(w.data);
 }
 
@@ -5876,6 +6011,7 @@ struct LoadedState {
     StateHeader header;
     RomSettings rom;
     bool mdplus = false;
+    bool other_coop_code = false;                   // saved in co-op by a build with other code
     MdPlus::State music;
 };
 
@@ -5953,6 +6089,9 @@ bool load_machine_parts(StateReader& r, LoadedState& out)
         }
         g_vine_camera_x = s.get<int32_t>();
         s.get(g_was_airborne);
+        g_was_airborne2 = true;
+        g_coop_air1 = g_was_airborne;               // (no tap until the next vertical blank's sample)
+        g_coop_air2 = true;
         s.get(g_plane_refill.pending);
         s.get_array(g_plane_refill.old_x);
         out.music.track = s.get<int32_t>();
@@ -5964,6 +6103,13 @@ bool load_machine_parts(StateReader& r, LoadedState& out)
         out.music.fade_left = s.get<int32_t>();
         return s.ok();
     });
+    if (ok && out.rom.coop) {                       // (none in states up to v0.8.0-beta)
+        uint64_t code = 0;
+        if (!load_section(r, "COOP", [&](StateReader& s) { s.get(code); return s.ok(); }) || code != port_code_hash()) {
+            out.other_coop_code = true;
+            return false;
+        }
+    }
     return ok && r.done();
 }
 
@@ -5992,7 +6138,7 @@ bool load_machine(const std::vector<uint8_t>& data, LoadedState& out, std::strin
         LoadedState ignored;
         read_state_header(back, h, error);
         load_machine_parts(back, ignored);
-        error = "is damaged";
+        error = out.other_coop_code ? "was saved in co-op by another version of the port" : "is damaged";
         return false;
     }
     g_mdplus_on = out.mdplus;
@@ -6013,7 +6159,261 @@ bool load_machine(const std::vector<uint8_t>& data, LoadedState& out, std::strin
     g_scroll_smoother.reset();
     g_interp.reset();
     storm::reset();
+    rumble::reset();
     return true;
+}
+
+// ---- Rewind (rewind.h) ----
+const char* states_blocked();
+bool rewind_blocked();
+rewind_log::History g_history;
+bool g_rewind_on = false;                           // recording (Enhancements > Rewind, and allowed now)
+int g_history_builds = -1;                          // g_rom_builds when the log started
+constexpr size_t kStateHeaderBytes = 48;            // (save_machine's header: the time differs)
+
+// FNV-1a over a state's machine (all but the header): equal states, equal hashes.
+uint64_t state_body_hash(const std::vector<uint8_t>& state)
+{
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (size_t i = kStateHeaderBytes; i < state.size(); i++)
+        h = (h ^ state[i]) * 0x100000001B3ull;
+    return h;
+}
+
+rewind_log::FrameInput rewind_input_now()
+{
+    rewind_log::FrameInput in;
+    in.p1 = g_bus.buttons;
+    std::memcpy(in.coop, &g_bus.ram[0xFF30], sizeof(in.coop));
+    in.jump_stage = (int8_t)g_bus.jump_stage;
+    in.airborne = (g_was_airborne ? 1 : 0) | (g_was_airborne2 ? 2 : 0);
+    return in;
+}
+
+void rewind_apply(const rewind_log::FrameInput& in)
+{
+    g_bus.buttons = in.p1;
+    std::memcpy(&g_bus.ram[0xFF30], in.coop, sizeof(in.coop));
+    g_bus.jump_stage = in.jump_stage;
+    g_was_airborne = in.airborne & 1;
+    g_was_airborne2 = in.airborne & 2;
+    g_coop_air1 = g_was_airborne;
+    g_coop_air2 = g_was_airborne2;
+}
+
+// Just before game frame `frame` runs, its input set: a state when one is due, then the input.
+// Off (or Boss Rush, Hardcore), or the ROM image rebuilt (settings, co-op, a load): starts again.
+void rewind_record(int frame)
+{
+    if (!g_rewind_on || rewind_blocked() || g_history_builds != g_rom_builds) {
+        g_history.clear();
+        g_history_builds = g_rom_builds;
+        if (!g_rewind_on || rewind_blocked())
+            return;
+    }
+    if (g_history.state_due(frame) && !g_bus.at_main_loop)  // (never halfway to co-op's image)
+        g_history.add_state(frame, save_machine(frame));
+    g_history.add_input(frame, rewind_input_now());
+}
+
+// A state from the history in place: the machine only (MD+, the ROM image, the settings stay).
+bool load_machine_quick(const std::vector<uint8_t>& data, LoadedState* out = nullptr)
+{
+    StateReader r(data.data(), data.size());
+    LoadedState ignored;
+    LoadedState& o = out ? *out : ignored;
+    std::string error;
+    if (!read_state_header(r, o.header, error) || !load_machine_parts(r, o))
+        return false;
+    g_bus.at_main_loop = nullptr;
+    g_fade.reset();
+    g_scroll_smoother.reset();
+    g_interp.reset();
+    storm::reset();
+    rumble::reset();
+    return true;
+}
+
+// Runs frames `from` to `to` - 1 again from the machine as it is, with the inputs logged, not
+// drawn. `each`: the state at the start of each frame run.
+void rewind_replay(int from, int to, std::vector<std::vector<uint8_t>>* each = nullptr)
+{
+    static std::vector<uint32_t> scratch(kMaxOutWidth * kSubpixels * kFrameRows);
+    g_draw_off = true;
+    for (int f = from; f < to; f++) {
+        const rewind_log::FrameInput* in = g_history.input(f);
+        if (!in)
+            break;
+        if (each)
+            each->push_back(save_machine(f));
+        rewind_apply(*in);
+#ifdef COI_NATIVE
+        g_native_frame = f;
+#endif
+        run_frame(scratch.data());
+    }
+    g_draw_off = false;
+}
+
+// The machine as it was at the start of game frame `frame` (oldest() to newest()).
+bool rewind_rebuild(int frame)
+{
+    int from = 0;
+    std::vector<uint8_t> state;
+    if (g_history.empty() || frame < g_history.oldest() || frame > g_history.newest()
+        || !g_history.state_at(frame, from, state) || !load_machine_quick(state))
+        return false;
+    rewind_replay(from, frame);
+    return true;
+}
+
+// Rewind held, in a window: each picture shows an earlier frame. The states at the start of each
+// frame of one kept state's second are cached (built once, not drawn); a picture loads one and
+// runs that frame, drawn and not heard. The second before is built meanwhile, a few frames a
+// picture, so stepping into it doesn't stall.
+struct RewindPlay {
+    bool active = false;
+    int shown = 0;                  // the frame whose picture shows (the machine is at its end)
+    int pictures = 0;               // pictures since Rewind began
+    uint32_t game = 0;              // save_slots::game_id as Rewind began
+    int block = -1;                 // cache[i]: the state at the start of frame block + i
+    std::vector<std::vector<uint8_t>> cache;
+    int prev = -1, prev_end = 0, prev_next = 0;     // the second before: built up to prev_next
+    std::vector<std::vector<uint8_t>> prev_cache;
+    std::vector<uint8_t> prev_machine;              // where its build got to (empty: not started)
+    LoadedState loaded;             // the last state shown (its MD+ music)
+    bool moved = false;             // a frame before has been shown
+    std::vector<uint8_t> start;     // the machine as Rewind began (put back if it never moved)
+};
+RewindPlay g_rp;
+
+// Builds up to `limit` more frames of the second from kept state `from` to `end`. True: all built.
+bool rewind_build(int from, int end, int& next, std::vector<std::vector<uint8_t>>& cache,
+                  std::vector<uint8_t>& machine, int limit)
+{
+    if (next >= end)
+        return true;
+    if (machine.empty()) {
+        int at = 0;
+        if (!g_history.state_at(from, at, machine) || at != from) {
+            next = end;                             // (can't: leave it short)
+            return true;
+        }
+    }
+    if (!load_machine_quick(machine)) {
+        next = end;
+        return true;
+    }
+    const int to = std::min(end, next + limit);
+    rewind_replay(next, to, &cache);
+    next = to;
+    machine = save_machine(next);
+    return next >= end;
+}
+
+// Starts on the second before the cached one (built a few frames a picture).
+void rewind_prepare_before()
+{
+    g_rp.prev = g_history.empty() || g_rp.block <= g_history.oldest() ? -1 : g_history.state_frame_at(g_rp.block - 1);
+    g_rp.prev_end = g_rp.block;
+    g_rp.prev_next = g_rp.prev;
+    g_rp.prev_cache.clear();
+    g_rp.prev_machine.clear();
+}
+
+// The cache for the second holding `frame`, built now.
+void rewind_set_block(int frame)
+{
+    g_rp.block = g_history.state_frame_at(frame);
+    g_rp.cache.clear();
+    std::vector<uint8_t> machine;
+    int next = g_rp.block;
+    rewind_build(g_rp.block, g_history.state_frame_after(g_rp.block), next, g_rp.cache, machine, 1 << 30);
+    rewind_prepare_before();
+}
+
+// Rewind can begin: the log runs up to now and holds a frame before the last one run.
+bool rewind_can_start(int frames_run)
+{
+    return !g_history.empty() && frames_run - 1 > g_history.oldest() && g_history.newest() == frames_run;
+}
+
+void rewind_start(int frames_run, std::vector<uint8_t>&& start)
+{
+    g_rp = RewindPlay();
+    g_rp.start = std::move(start);
+    g_rp.active = true;
+    g_rp.shown = frames_run - 1;
+    g_rp.game = save_slots::game_id(g_bus);
+    rewind_set_block(g_rp.shown - 1);
+}
+
+// One picture of Rewind: `step` frames further back (no further than the oldest kept), drawn
+// into `pixels`.
+void rewind_tick(uint32_t* pixels, int step)
+{
+    g_rp.pictures++;
+    const int target = std::max(g_history.oldest(), g_rp.shown - step);
+    if (target < g_rp.block) {
+        if (g_rp.prev >= 0 && target >= g_rp.prev) {
+            rewind_build(g_rp.prev, g_rp.prev_end, g_rp.prev_next, g_rp.prev_cache, g_rp.prev_machine, 1 << 30);
+            g_rp.block = g_rp.prev;
+            g_rp.cache = std::move(g_rp.prev_cache);
+            rewind_prepare_before();
+        } else {
+            rewind_set_block(target);
+        }
+    } else if (g_rp.prev >= 0) {
+        rewind_build(g_rp.prev, g_rp.prev_end, g_rp.prev_next, g_rp.prev_cache, g_rp.prev_machine, step + 1);
+    }
+    const int index = target - g_rp.block;
+    const rewind_log::FrameInput* in = g_history.input(target);
+    if (index < 0 || index >= (int)g_rp.cache.size() || !in || !load_machine_quick(g_rp.cache[index], &g_rp.loaded))
+        return;                                     // (nothing to show: the picture stays)
+    g_rp.shown = target;
+    g_rp.moved = true;
+    rewind_apply(*in);
+#ifdef COI_NATIVE
+    g_native_frame = target;
+#endif
+    g_rewind_showing = true;
+    run_frame(pixels);                              // (drawn; its sound isn't played)
+    g_rewind_showing = false;
+}
+
+// Rewind let go: the game plays on from the end of the frame shown, and the log forgets what came
+// after. Returns the frames run now.
+int rewind_end()
+{
+    const int frames = g_rp.shown + 1;
+    std::printf("Rewind: back to frame %d (%d pictures)\n", frames, g_rp.pictures);
+    if (!g_rp.moved) {
+        load_machine_quick(g_rp.start);
+    } else {
+        g_history.truncate(frames);
+        if (g_mdplus_on)
+            g_mdplus.restore(g_rp.loaded.music);
+    }
+    save_slots::state_loaded(g_bus, g_rp.game);
+    if (g_rp.moved)
+        save_slots::rewound(g_bus);
+    time_attack::rewound(frames);
+    g_rp = RewindPlay();
+    return frames;
+}
+
+// A short fade at the start (in) or the end (out) of `samples` (`channels` interleaved), so the
+// sound doesn't start or stop with a click.
+void fade_audio(std::vector<int16_t>& samples, int channels, bool in)
+{
+    const size_t frames = samples.size() / channels;
+    const size_t ramp = std::min<size_t>(frames, (size_t)g_sound.sample_rate() / 100);    // 10 ms
+    for (size_t i = 0; i < frames; i++) {
+        const float t = ramp ? std::min(1.0f, (float)i / ramp) : 1.0f;
+        const float gain = in ? t : 1.0f - t;
+        for (int c = 0; c < channels; c++)
+            samples[i * channels + c] = (int16_t)(samples[i * channels + c] * gain);
+    }
 }
 
 std::string state_path(int slot)
@@ -6052,11 +6452,134 @@ bool read_state_file(const std::string& path, std::vector<uint8_t>& data)
 // game (hardcore.asm's $FFFF29), which are meant to be played through. nullptr: allowed.
 const char* states_blocked()
 {
+    if (time_attack::active())
+        return "Save states are off in Time Attack";
     if (g_bus.ram[0xFF1E])
         return "Save states are off in Boss Rush";
     if (g_bus.ram[0xFF29])
         return "Save states are off in Hardcore";
     return nullptr;
+}
+
+// Rewind is off where save states are, but on in a Time Attack replay (its controls).
+bool rewind_blocked()
+{
+    return states_blocked() && !time_attack::replaying();
+}
+
+// ---- Time Attack (time_attack.h) ----
+// A run's or a replay's settings over the player's (time_attack::Override), and what they were.
+bool g_ta_overriding = false;
+struct TaBefore {
+    bool widescreen, smooth_swing, easy_bounce, clean_rock_edges, smooth_fades, smooth_water, smooth_glass,
+        smooth_animation, storm, sprite_limit;
+} g_ta_before;
+
+void time_attack_overrides()
+{
+    const time_attack::Override o = time_attack::override_now();
+    if (o.on) {
+        if (!g_ta_overriding) {
+            g_ta_before = {g_widescreen, g_smooth_swing, g_easy_bounce, g_clean_rock_edges, g_smooth_fades, g_smooth_water,
+                           g_smooth_glass, g_smooth_animation, g_storm, g_vdp.sprite_limit};
+            g_ta_overriding = true;
+        }
+        if (g_widescreen != o.widescreen && (!o.widescreen || g_wide_available))
+            set_widescreen(o.widescreen);
+        if (g_smooth_swing != o.smooth_swing && (!o.smooth_swing || g_smooth_swing_available))
+            set_smooth_swing(o.smooth_swing);
+        g_easy_bounce = o.easy_bounce;
+        if (o.vanilla_look) {                       // (the windowed loop sets these from the settings each picture)
+            g_clean_rock_edges = g_smooth_fades = g_smooth_water = g_smooth_glass = g_smooth_animation = g_storm = false;
+            g_vdp.sprite_limit = true;
+        }
+    } else if (g_ta_overriding) {
+        g_ta_overriding = false;
+        const TaBefore& b = g_ta_before;
+        if (g_widescreen != b.widescreen)
+            set_widescreen(b.widescreen);
+        if (g_smooth_swing != b.smooth_swing)
+            set_smooth_swing(b.smooth_swing);
+        g_easy_bounce = b.easy_bounce;
+        g_clean_rock_edges = b.clean_rock_edges;
+        g_smooth_fades = b.smooth_fades;
+        g_smooth_water = b.smooth_water;
+        g_smooth_glass = b.smooth_glass;
+        g_smooth_animation = b.smooth_animation;
+        g_storm = b.storm;
+        g_vdp.sprite_limit = b.sprite_limit;
+    }
+}
+
+bool g_cheats_on = false;                           // any cheat on (time_attack_between_frames)
+
+// After a game frame: achievements (achievements.h), and an unlock's chime.
+void achievements_after_frame()
+{
+    achievements::Frame f;
+    f.cheats = g_cheats_on;
+    f.replay = time_attack::replaying();
+    f.quiet = save_slots::g_quiet;
+    achievements::frame(g_bus.ram, f);
+    if (const uint8_t sound = achievements::take_sound())
+        g_sound.voices.play_chime(sound);
+}
+
+// Between game frames: Time Attack's ROM image (switched at the top of the game's main loop, as
+// co-op's is), its settings, a replay to start, and a run's replay to begin recording. True: a
+// replay was loaded (the machine is the one it began with).
+bool time_attack_between_frames(int frame)
+{
+    if (time_attack::rom_wanted() != g_ta_rom) {
+        g_ta_rom = !g_ta_rom;
+        if (!g_bus.at_main_loop)                    // (a switch already due builds with it)
+            g_bus.at_main_loop = [] { build_rom(); };
+    }
+    const bool cheats = g_cheats.invincibility || g_cheats.infinite_power || g_cheats.infinite_tries || g_cheats.infinite_items
+                        || g_cheats.infinite_continues || g_cheats.full_power || g_cheats.walk_faster || g_cheats.moon_jump
+                        || g_cheats.midair_jump;
+    time_attack::set_cheats(cheats);
+    g_cheats_on = cheats;
+    time_attack_overrides();
+    bool loaded = false;
+    time_attack::Replay replay;
+    if (time_attack::take_watch_request(replay)) {
+        LoadedState state;
+        std::string error;
+        if (replay.settings.mdplus != g_mdplus_on) {
+            time_attack::replay_failed(replay.settings.mdplus ? "This replay needs the MD+ soundtrack on"
+                                                              : "This replay needs the MD+ soundtrack off");
+        } else {
+            g_ta_rom = true;
+            if (load_machine(replay.state, state, error)) {
+                time_attack::begin_replay();
+                time_attack_overrides();
+                loaded = true;
+            } else {
+                std::fprintf(stderr, "Time Attack replay: %s\n", error.c_str());
+                time_attack::replay_failed("This replay can't be played");
+            }
+        }
+    }
+    if (time_attack::take_record_request())
+        time_attack::begin_recording(save_machine(frame), {g_widescreen, g_smooth_swing, g_easy_bounce, g_mdplus_on});
+    // Rewind in a replay goes back no further than its start, nor on past its end.
+    static bool replaying = false;
+    if (loaded || replaying != time_attack::replaying())
+        g_history.clear();
+    replaying = time_attack::replaying();
+    return loaded;
+}
+
+// Just before a game frame runs: a replay's input in place of the player's, or the run's input
+// logged.
+void time_attack_frame_input(int frame)
+{
+    time_attack::frame_start(frame);
+    if (const rewind_log::FrameInput* in = time_attack::replay_input())
+        rewind_apply(*in);
+    else
+        time_attack::record_input(rewind_input_now());
 }
 
 // Game > Save Slot's line for each slot (1-5): the stage and when it was saved, or "Empty".
@@ -6253,16 +6776,32 @@ int main(int argc, char** argv)
     int vdp_every = 0;                              // --vdp-every N DIR (headless): save RAM, VRAM, CRAM every N frames
     std::string vdp_every_dir;
     std::string snapshot_picture;                   // F9 (Debug): where to save the window's picture once drawn
+    bool screenshot_due = false;                    // F12 or Share: the window's picture once drawn (screenshot.h)
     int headless_frames = 0;
     std::vector<Press> presses;
     std::vector<Press> presses2;                    // --press2: Player 2's (co-op), headless or windowed
     int join2_frame = -1;                           // --join2: Player 2 joins at this frame, headless or windowed
     int leave2_frame = -1;                          // --leave2: and leaves at this one
     std::vector<std::pair<int, int>> fast_forwards; // --fast-forward FIRST-LAST, in pictures
+    std::vector<std::pair<int, int>> rewind_holds;  // --rewind-hold FIRST-LAST, in pictures (a window)
     std::string state_hash_path;                    // --state-hash: one line per game frame
     std::string picture_hash_path;                  // --picture-hash: one line per picture drawn
     std::string save_state_path, load_state_path;   // --save-state-at N FILE, --load-state FILE
+    bool clear_cheats = false;                      // --clear-cheats
+    int cheats_off_at = -1;                         // --cheats-off-at
+    int capture_first = -1, capture_last = -1;      // --capture-every
+    std::string capture_dir;
     int save_state_frame = -1;
+    // Rewind's tests: --rewind (record headless), --rewind-check A B (at the start of frame B,
+    // rebuild frame A and then B, and compare with the machine as it was), --rewind-play A B (at
+    // the start of frame B, back to A, and play on from there).
+    bool rewind_forced = false;
+    int rewind_check_a = -1, rewind_check_b = -1, rewind_play_a = -1, rewind_play_b = -1;
+    // Time Attack's tests: --time-attack FRAME:RUN starts a run at a game frame (RUN as
+    // time_attack::start_from_command_line takes it), --time-attack-watch FRAME:RUN plays its best
+    // run's replay, --time-attack-keep keeps records and replays of runs with cheats too.
+    std::vector<int> ta_start_frames;
+    int ta_watch_frame = -1;
     int save_slots_forced = -1;                     // --save-slots, --no-save-slots
     std::string saves_dir;                          // --saves DIR
     int gpu_vdp = 0;                                // --gpu-vdp 1, --gpu-vdp-check 2, --no-gpu-vdp -1
@@ -6276,12 +6815,17 @@ int main(int argc, char** argv)
     std::vector<int> switch_frames, reset_frames;   // menu actions to run headlessly (testing)
     std::vector<int> swing_switch_frames;
     std::vector<std::pair<int, int>> stage_jumps;   // frame, stage (1-28)
+    // Achievements' tests: --achievements-test lets cheats and --go-to-stage unlock them,
+    // --achievements-print lists those unlocked at the start and the end of a run.
+    bool achievements_print = false;
     // This run only, over the saved settings.
     bool no_widescreen = false, easy_bounce = false, smooth_swing = false, no_smooth_swing = false, smooth_scroll = false, crt = false;
     bool no_smooth_scroll = false, vanilla_rock_edges = false, vanilla_fades = false, vanilla_water = false, vanilla_glass = false, show_fps = false, show_coordinates = false, interpolate = false;
     bool no_interpolate = false, log_mdplus = false;
     int mdplus = -1;                                // --mdplus / --no-mdplus
     int volumes[3] = {-1, -1, -1};                  // --master-volume, --music-volume, --effects-volume (percent)
+    int surround_forced = -1;                       // --surround 6 or 8 (channels), --no-surround: 0
+    int extra_channels = -1;                        // --extra-sound-channels (and --no-)
     int clear_fm = -1, clean_psg = -1, low_pass = -1;  // --clear-fm, --clean-psg, --model1-low-pass (and --no-)
     double interp_back = -1;                        // --interp-back (testing)
     int between = 0;                                // --between N (headless): pictures between frames, each frame
@@ -6294,6 +6838,7 @@ int main(int argc, char** argv)
     int hqx = -1;                                   // scale, -1 = the saved setting
     float clean_edge_width = -1;                    // cleanEdge's line width, -1 = the saved setting
     int capture_frame = -1;                         // windowed test: save the picture at this frame
+    int color_vision_mode = -1, color_vision_strength = -1;    // --color-vision, --color-vision-strength
     std::string capture_path;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -6322,6 +6867,10 @@ int main(int argc, char** argv)
         else if (arg == "--mdplus") mdplus = 1;
         else if (arg == "--no-mdplus") mdplus = 0;
         else if (arg == "--log-mdplus") log_mdplus = true;
+        else if (arg == "--extra-sound-channels") extra_channels = 1;
+        else if (arg == "--surround" && i + 1 < argc) surround_forced = std::atoi(argv[++i]) >= 8 ? 8 : 6;
+        else if (arg == "--no-surround") surround_forced = 0;
+        else if (arg == "--no-extra-sound-channels") extra_channels = 0;
         else if (arg == "--clear-fm") clear_fm = 1;
         else if (arg == "--no-clear-fm") clear_fm = 0;
         else if (arg == "--clean-psg") clean_psg = 1;
@@ -6342,6 +6891,14 @@ int main(int argc, char** argv)
         else if (arg == "--no-coop-camera") coop_camera = 0;
         else if (arg == "--cheat" && i + 1 < argc) cheats.push_back(argv[++i]);
         else if (arg == "--crt") crt = true;
+        else if (arg == "--color-vision" && i + 1 < argc) {
+            color_vision_mode = color_vision::parse(argv[++i]);
+            if (color_vision_mode < 0) {
+                std::fprintf(stderr, "--color-vision: off, protanopia, deuteranopia or tritanopia\n");
+                return 1;
+            }
+        }
+        else if (arg == "--color-vision-strength" && i + 1 < argc) color_vision_strength = std::atoi(argv[++i]);
         else if (arg == "--crash-test" && i + 1 < argc) crash_test = argv[++i];
         else if (arg == "--console") {}           // handled first thing in main
         else if (arg == "--stdout" && i + 1 < argc) {   // (Android has none; an app's process outlives main)
@@ -6429,6 +6986,8 @@ int main(int argc, char** argv)
         else if (arg == "--save-slots") save_slots_forced = 1;
         else if (arg == "--no-save-slots") save_slots_forced = 0;
         else if (arg == "--saves" && i + 1 < argc) saves_dir = argv[++i];
+        else if (arg == "--achievements-test") achievements::g_test = true;
+        else if (arg == "--achievements-print") achievements_print = true;
         else if (arg == "--no-sprite-masking") g_vdp.sprite_masking = false;
         else if (arg == "--switch-widescreen" && i + 1 < argc) switch_frames.push_back(std::atoi(argv[++i]));
         else if (arg == "--reset" && i + 1 < argc) reset_frames.push_back(std::atoi(argv[++i]));
@@ -6494,6 +7053,14 @@ int main(int argc, char** argv)
                 return 1;
             }
             fast_forwards.push_back({std::atoi(spec.c_str()), std::atoi(spec.c_str() + dash + 1)});
+        } else if (arg == "--rewind-hold" && i + 1 < argc) {
+            const std::string spec = argv[++i];
+            const size_t dash = spec.find('-');
+            if (dash == std::string::npos) {
+                std::fprintf(stderr, "bad --rewind-hold value (FIRST-LAST): %s\n", spec.c_str());
+                return 1;
+            }
+            rewind_holds.push_back({std::atoi(spec.c_str()), std::atoi(spec.c_str() + dash + 1)});
         } else if (arg == "--state-hash" && i + 1 < argc) {
             state_hash_path = argv[++i];
         } else if (arg == "--picture-hash" && i + 1 < argc) {
@@ -6503,8 +7070,43 @@ int main(int argc, char** argv)
         } else if (arg == "--save-state-at" && i + 2 < argc) {
             save_state_frame = std::atoi(argv[++i]);
             save_state_path = argv[++i];
+        } else if (arg == "--rumble-log" && i + 1 < argc) {
+            if (!rumble::open_log(argv[++i]))
+                std::fprintf(stderr, "Could not write %s\n", argv[i]);
         } else if (arg == "--load-state" && i + 1 < argc) {
             load_state_path = argv[++i];
+        } else if (arg == "--clear-cheats") {
+            clear_cheats = true;
+        } else if (arg == "--cheats-off-at" && i + 1 < argc) {
+            cheats_off_at = std::atoi(argv[++i]);
+        } else if (arg == "--capture-every" && i + 3 < argc) {
+            capture_first = std::atoi(argv[++i]);
+            capture_last = std::atoi(argv[++i]);
+            capture_dir = argv[++i];
+        } else if ((arg == "--time-attack" || arg == "--time-attack-watch") && i + 1 < argc) {
+            const std::string spec = argv[++i];
+            const size_t colon = spec.find(':');
+            if (colon == std::string::npos || !time_attack::start_from_command_line(spec.substr(colon + 1))) {
+                std::fprintf(stderr, "bad %s value (FRAME:stage:N[:hard][:enhanced], FRAME:round:N..., FRAME:full...): %s\n",
+                             arg.c_str(), spec.c_str());
+                return 1;
+            }
+            if (arg == "--time-attack")
+                ta_start_frames.push_back(std::atoi(spec.c_str()));
+            else
+                ta_watch_frame = std::atoi(spec.c_str());
+        } else if (arg == "--time-attack-keep") {
+            time_attack::g_keep_any = true;
+        } else if (arg == "--rewind") {
+            rewind_forced = true;
+        } else if (arg == "--rewind-check" && i + 2 < argc) {
+            rewind_forced = true;
+            rewind_check_a = std::atoi(argv[++i]);
+            rewind_check_b = std::atoi(argv[++i]);
+        } else if (arg == "--rewind-play" && i + 2 < argc) {
+            rewind_forced = true;
+            rewind_play_a = std::atoi(argv[++i]);
+            rewind_play_b = std::atoi(argv[++i]);
         } else rom_path = arg;
     }
 
@@ -6586,6 +7188,11 @@ int main(int argc, char** argv)
         settings.smooth_water = false;
     if (vanilla_glass)
         settings.smooth_glass = false;
+    if (color_vision_mode >= 0)
+        settings.color_vision = color_vision_mode;
+    if (color_vision_strength >= 0)
+        settings.color_vision_strength = color_vision_strength;
+    color_vision::set(settings.color_vision, settings.color_vision_strength);
     if (show_fps)
         settings.show_fps = true;
     if (show_coordinates)
@@ -6604,23 +7211,30 @@ int main(int argc, char** argv)
         settings.clear_fm = look.clear_fm;
         settings.clean_psg = look.clean_psg;
         settings.low_pass = look.low_pass;
+        settings.extra_channels = look.extra_channels;
+        settings.surround = look.surround;
+        settings.rewind = look.rewind;              // (Rewind too: off in Vanilla)
     }
     if (headless_frames != 0)
-        settings.clear_fm = settings.clean_psg = settings.low_pass = false;
+        settings.clear_fm = settings.clean_psg = settings.low_pass = settings.extra_channels = false;
     if (clear_fm >= 0)
         settings.clear_fm = clear_fm;
     if (clean_psg >= 0)
         settings.clean_psg = clean_psg;
     if (low_pass >= 0)
         settings.low_pass = low_pass;
+    if (extra_channels >= 0)
+        settings.extra_channels = extra_channels;
     g_sound.clear_fm = settings.clear_fm;
     g_sound.clean_psg = settings.clean_psg;
     g_sound.low_pass = settings.low_pass;
+    g_sound.voices.enabled = settings.extra_channels;
     for (int i = 0; i < 3; i++)
         if (volumes[i] >= 0)
             *std::array{&settings.master_volume, &settings.music_volume, &settings.effects_volume}[i] = volumes[i];
     for (int* v : {&settings.master_volume, &settings.music_volume, &settings.effects_volume})
         *v = std::clamp(*v, 0, 100);
+    settings.surround_lfe = settings.surround_lfe == 120 ? 120 : 80;
     settings.touch_size = std::clamp(settings.touch_size, 60, 130);
     settings.touch_opacity = std::clamp(settings.touch_opacity, 20, 200);
     settings.touch_in = std::clamp(settings.touch_in, 0, 30);
@@ -6633,7 +7247,15 @@ int main(int argc, char** argv)
     if (saves_dir.empty() && !settings_folder().empty())
         saves_dir = settings_folder() + "saves";
     save_slots::init(saves_dir.empty() ? saves_dir : saves_dir + "/", cartridge_hash());
-    g_bus.each_main_loop = save_slots::main_loop;
+    time_attack::init(saves_dir.empty() ? saves_dir : saves_dir + "/", cartridge_hash());
+    achievements::init(saves_dir.empty() ? saves_dir : saves_dir + "/");
+    achievements::set_rom(&g_rom_cartridge);
+    if (achievements_print)
+        std::puts(("Achievements: " + achievements::unlocked_keys()).c_str());
+    g_bus.each_main_loop = [](Bus& bus) {
+        time_attack::main_loop(bus);
+        save_slots::main_loop(bus);
+    };
     // Scripted runs go straight to the options screen unless asked otherwise.
     if (save_slots_forced < 0 && (headless_frames != 0 || g_bus.start_stage >= 0 || !stage_jumps.empty()))
         save_slots_forced = 0;
@@ -6643,6 +7265,8 @@ int main(int argc, char** argv)
     g_bus.on_cartridge_write = [](uint32_t address, uint16_t value) {
         if (g_mdplus_on)
             g_mdplus.write(address, value);
+        if (g_mdplus_on && address == 0x03F7FE && (value >> 8 == 0x11 || value >> 8 == 0x12))
+            g_sound.voices.stop_loops();            // (the driver sees no music start with MD+)
     };
     if (log_mdplus)
         g_mdplus.on_command = [](uint16_t command) {
@@ -6855,6 +7479,10 @@ int main(int argc, char** argv)
 
     if (headless_frames > 0) {
         std::vector<int16_t> all_audio;
+        Surround surround(g_sound.sample_rate());
+        g_sound.apart = surround_forced > 0;
+        if (g_sound.apart)
+            surround.set(surround_forced, settings.surround_lfe);
         if (gpu_vdp) {                              // OpenGL from a hidden window
             SDL_Init(SDL_INIT_VIDEO);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
@@ -6893,7 +7521,12 @@ int main(int argc, char** argv)
                 return 1;
             }
             frame = loaded.header.frame;
+            if (clear_cheats) {
+                g_cheats = Cheats{};
+                build_rom();
+            }
             save_slots::state_loaded(g_bus, 0);
+            achievements::assisted();
             std::printf("Loaded %s (game frame %d)\n", load_state_path.c_str(), frame);
         }
         for (int picture = 0; picture < headless_frames; picture++) {
@@ -6904,10 +7537,49 @@ int main(int argc, char** argv)
           for (int step = 0; step < steps; step++, frame++) {
             if (step > 0 && !is_cutscene_state(g_bus.ram))
                 break;                              // the scene ended within the picture
+            if (rewind_forced) {
+                g_rewind_on = true;
+                static uint64_t hash_a = 0;
+                static std::vector<uint8_t> state_a;
+                if (frame == rewind_check_a)
+                    hash_a = state_body_hash(state_a = save_machine(frame));
+                if (frame == rewind_check_b) {
+                    const uint64_t hash_b = state_body_hash(save_machine(frame));
+                    const bool a_ok = rewind_rebuild(rewind_check_a);
+                    const std::vector<uint8_t> rebuilt_a = save_machine(rewind_check_a);
+                    const uint64_t got_a = state_body_hash(rebuilt_a);
+                    if (got_a != hash_a && getenv("COI_REWIND_DUMP")) {
+                        write_state_file("rewind_a.state", state_a);
+                        write_state_file("rewind_a_rebuilt.state", rebuilt_a);
+                    }
+                    const bool b_ok = rewind_rebuild(frame);
+                    const uint64_t got_b = state_body_hash(save_machine(frame));
+                    std::printf("rewind check: frame %d %016llx rebuilt %016llx %s; frame %d %016llx rebuilt %016llx %s\n",
+                                rewind_check_a, (unsigned long long)hash_a, (unsigned long long)got_a,
+                                a_ok && got_a == hash_a ? "SAME" : "DIFFERENT", frame, (unsigned long long)hash_b,
+                                (unsigned long long)got_b, b_ok && got_b == hash_b ? "SAME" : "DIFFERENT");
+                }
+                if (frame == rewind_play_b) {
+                    const int from = g_history.state_frame_at(rewind_play_a);
+                    if (rewind_rebuild(rewind_play_a)) {
+                        std::printf("rewind play: rebuilt from the state at frame %d (log from %d)\n", from, g_history.oldest());
+                        g_history.truncate(rewind_play_a);
+                        save_slots::rewound(g_bus);
+                        time_attack::rewound(rewind_play_a);
+                        achievements::assisted();
+                        std::printf("rewind play: frame %d back to %d\n", frame, rewind_play_a);
+                        frame = rewind_play_a;
+                        rewind_play_b = -1;
+                    } else {
+                        std::printf("rewind play: frame %d can't go back to %d\n", frame, rewind_play_a);
+                    }
+                }
+            }
 #ifdef COI_NATIVE
             g_native_frame = frame;
 #endif
             g_bus.buttons = easy_bounce_buttons();
+            const uint8_t bounce2 = easy_bounce_buttons2();
             for (const Press& p : presses)
                 if (frame >= p.first && frame <= p.last)
                     g_bus.buttons |= p.button;
@@ -6915,6 +7587,10 @@ int main(int argc, char** argv)
             // for (--coop-camera), as a window does with the setting on.
             g_overscan_wanted = coop_camera == 1 && g_coop_rom && g_bus.ram[0xFC00];
             static bool finale_left = false;        // (the finale's leave: not back in)
+            if (frame == cheats_off_at) {           // --cheats-off-at
+                g_cheats = Cheats{};
+                build_rom();
+            }
             const bool p2_in = join2_frame >= 0 && frame >= join2_frame && (leave2_frame < 0 || frame < leave2_frame)
                                && !finale_left;
             static bool leaving = false;            // as a window's leave: Player 1 back, the
@@ -6937,20 +7613,24 @@ int main(int argc, char** argv)
                     g_bus.ram[0xFF30] = g_bus.ram[0xFF31] = 0;
                     g_bus.at_main_loop = [] {
                         build_rom();
+                        coop_ring_switched(false);
                         coop_ended();
                     };
                 }
             }
             if (p2_in && !g_coop_rom) {
                 g_coop_rom = true;                  // co-op's patches while Player 2 plays
-                g_bus.at_main_loop = [] { build_rom(); };
+                g_bus.at_main_loop = [] {
+                    build_rom();
+                    coop_ring_switched(true);
+                };
             }
             if (p2_in) {                            // co-op's Player 2, headless
                 uint8_t p2 = 0;
                 for (const Press& p : presses2)
                     if (frame >= p.first && frame <= p.last)
                         p2 |= p.button;
-                g_bus.ram[0xFF30] = p2 & (uint8_t)~BTN_START;
+                g_bus.ram[0xFF30] = (p2 | bounce2) & (uint8_t)~BTN_START;
                 g_bus.ram[0xFF31] = 1;
             }
             for (const Poke& p : pokes)
@@ -6970,8 +7650,10 @@ int main(int argc, char** argv)
                 if (frame == f)
                     set_smooth_swing(!g_smooth_swing);
             for (const auto& [f, stage] : stage_jumps)
-                if (frame == f)
+                if (frame == f) {
                     g_bus.jump_stage = kStageIndex[stage - 1];
+                    achievements::debug_skip();
+                }
             if (g_vdp.trace)
                 std::printf("[frame %d]\n", frame);
 #if defined(COI_NATIVE) && !defined(COI_NO_INTERPRETER)
@@ -6979,7 +7661,16 @@ int main(int argc, char** argv)
                 if (frame == f)
                     probe_capture(frame);
 #endif
+            for (int f : ta_start_frames)
+                if (frame == f)
+                    time_attack::start_now(g_bus);
+            if (frame == ta_watch_frame)
+                time_attack::watch_now();
+            time_attack_between_frames(frame);
+            time_attack_frame_input(frame);
+            rewind_record(frame);
             run_frame(pixels.data());
+            achievements_after_frame();
             gpu_vdp_finish(pixels.data(), frame, picture == headless_frames - 1);   // (read for --dump)
             if (save_slots::picture_due()) {
                 const int w = g_out_width * g_scale, h = Vdp::kScreenHeight;
@@ -7053,16 +7744,22 @@ int main(int argc, char** argv)
                     std::printf("frame %5d (picture %5d): GameState $%02X\n", frame, picture, state);
                 last = state;
             }
-            if (!wav_path.empty() && steps == 1)    // muted while fast-forwarding
+            if (g_sound.apart && steps == 1)
+                mix_surround(surround, all_audio);
+            else if (!wav_path.empty() && steps == 1)   // muted while fast-forwarding
                 all_audio.insert(all_audio.end(), g_audio.begin(), g_audio.end());
           }
         }
         if (!wav_path.empty())
-            write_wav(wav_path.c_str(), all_audio, g_sound.sample_rate());
+            write_wav(wav_path.c_str(), all_audio, g_sound.sample_rate(), g_sound.apart ? surround_forced : 2);
+        if (g_sound.apart)
+            std::printf("Surround: lowest limiter gain %.3f\n", surround.lowest_limit);
         if (state_hash)
             std::fclose(state_hash);
         if (picture_hash_file)
             std::fclose(picture_hash_file);
+        if (achievements_print)
+            std::puts(("Achievements: " + achievements::unlocked_keys()).c_str());
 #ifdef COI_NATIVE_DEV
         native_dev_finish();
 #endif
@@ -7092,6 +7789,9 @@ int main(int argc, char** argv)
 #endif
 #endif
         gpu_vdp_report();
+        if (g_sound.voices.enabled)
+            std::printf("Effect voices: %u effects, at most %d at once, %u loops ended, lowest limiter gain %.3f\n",
+                        g_sound.voices.started, g_sound.voices.peak, g_sound.voices.ended_loops, g_sound.lowest_limit);
         std::printf("YM2612 timer expirations: A=%u B=%u\n", g_sound.timer_expirations[0],
                     g_sound.timer_expirations[1]);
         std::printf("Ran %d pictures, %d game frames; PC=%06X GameState=$%02X VIntMode=$%02X\n", headless_frames, frame,
@@ -7205,6 +7905,7 @@ int main(int argc, char** argv)
     g_gpu_timer.init();
 #endif
     Display display;
+    achievements::set_texture_maker([&display](const uint8_t* rgba, int w, int h) { return display.rgba_texture(rgba, w, h); });
     if (!display.init(window)) {
         std::fprintf(stderr, "Could not set up the display.\n");
         return 1;
@@ -7247,6 +7948,8 @@ int main(int argc, char** argv)
     // the layers through it separately is more than a phone's GPU can do 60 times a second
     // (the setting is kept for the other upscalers).
     auto scrolling_smoothly = [&] {
+        if (time_attack::override_now().vanilla_look)
+            return false;
 #ifdef __ANDROID__
         if (hqx_on() && settings.hqx == kCleanEdge)
             return false;
@@ -7266,7 +7969,25 @@ int main(int argc, char** argv)
     SDL_AudioSpec audio_spec = {SDL_AUDIO_S16, 2, g_sound.sample_rate()};
     // The game's sound and the MD+ music (mdplus.cpp) are two streams on one device, which
     // mixes them.
-    const SDL_AudioDeviceID audio_device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, nullptr);
+    const SDL_AudioSpec forced_spec = {SDL_AUDIO_F32, surround_forced, 48000};   // (--surround: whatever the device has)
+    SDL_AudioDeviceID audio_device = 0;
+    int hdmi_channels = 0;                          // (Android: what the device was opened with; 0: its default)
+    auto open_audio_device = [&] {
+        if (surround_forced > 0)
+            return SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &forced_spec);
+        SDL_AudioDeviceID id = 0;
+#ifdef __ANDROID__
+        // SDL opens the default device in stereo; more channels must be asked for, and Android's
+        // low-latency outputs don't have them.
+        hdmi_channels = settings.surround && surround_forced != 0 ? android_hdmi_channels() : 0;
+        SDL_SetHint(SDL_HINT_ANDROID_LOW_LATENCY_AUDIO, hdmi_channels ? "0" : "1");
+        const SDL_AudioSpec hdmi_spec = {SDL_AUDIO_S16, hdmi_channels, 48000};
+        if (hdmi_channels)
+            id = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &hdmi_spec);
+#endif
+        return id ? id : SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, nullptr);
+    };
+    audio_device = open_audio_device();
     SDL_AudioStream* audio = nullptr;
     SDL_AudioStream* music = nullptr;
     if (audio_device) {
@@ -7285,7 +8006,48 @@ int main(int argc, char** argv)
     }
     if (!audio)
         std::fprintf(stderr, "No audio: %s\n", SDL_GetError());
-    const int max_queued = g_sound.sample_rate() * 4 / 5;   // drop audio beyond 200 ms of latency
+    // Surround: both streams take 6 or 8 channels while the device has them (and the setting is
+    // on), and stereo otherwise. Looked at again now and then: the device may change, or its
+    // speakers. The sound already queued keeps the format it came in.
+    Surround game_surround(g_sound.sample_rate()), music_surround(44100);
+    std::vector<int16_t> surround_audio;
+    int surround_channels = 0;                      // 0: stereo
+    auto update_surround = [&] {
+#ifdef __ANDROID__
+        if (audio && surround_forced < 0 && hdmi_channels != (settings.surround ? android_hdmi_channels() : 0)) {
+            SDL_CloseAudioDevice(audio_device);     // (which unbinds the streams)
+            audio_device = open_audio_device();
+            SDL_BindAudioStream(audio_device, audio);
+            if (music)
+                SDL_BindAudioStream(audio_device, music);
+            SDL_ResumeAudioDevice(audio_device);
+        }
+#endif
+        SDL_AudioSpec spec;
+        int wanted = 0;
+        if (audio && surround_forced != 0 && (settings.surround || surround_forced > 0)
+            && SDL_GetAudioDeviceFormat(audio_device, &spec, nullptr))
+            wanted = spec.channels >= 8 ? 8 : spec.channels >= 6 ? 6 : 0;
+        if (wanted) {
+            game_surround.set(wanted, settings.surround_lfe);
+            music_surround.set(wanted, settings.surround_lfe);
+        }
+        if (wanted == surround_channels)
+            return;
+        surround_channels = wanted;
+        std::printf("Surround: %s\n", wanted == 8 ? "7.1" : wanted == 6 ? "5.1" : "off (stereo)");
+        game_surround.clear();
+        music_surround.clear();
+        g_sound.apart = wanted != 0;
+        const SDL_AudioSpec game_format = {SDL_AUDIO_S16, wanted ? wanted : 2, g_sound.sample_rate()};
+        const SDL_AudioSpec music_format = {SDL_AUDIO_S16, wanted ? wanted : 2, 44100};
+        SDL_SetAudioStreamFormat(audio, &game_format, nullptr);
+        if (music)
+            SDL_SetAudioStreamFormat(music, &music_format, nullptr);
+    };
+    update_surround();
+    auto audio_frame_bytes = [&] { return (surround_channels ? surround_channels : 2) * 2; };
+    const int max_queued = g_sound.sample_rate() / 5;   // drop audio beyond 200 ms of latency (in frames)
 
     auto fullscreen = [window] { return (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0; };
     auto update_cursor = [&] {
@@ -7306,6 +8068,7 @@ int main(int argc, char** argv)
             set_widescreen(settings.widescreen);
         if (settings.smooth_swing != g_smooth_swing)
             set_smooth_swing(settings.smooth_swing);
+        g_easy_bounce = settings.easy_bounce;
         smooth_scroll_on = settings.smooth_scroll;
         save_settings(settings);
     };
@@ -7362,6 +8125,9 @@ int main(int argc, char** argv)
             if (audio)
                 SDL_ClearAudioStream(audio);
             std::printf("Reset\n");
+            break;
+        case MenuAction::TimeAttack:
+            time_attack::open_from_menu();
             break;
         case MenuAction::Exit:
             running = false;
@@ -7467,6 +8233,7 @@ int main(int argc, char** argv)
             break;
         case MenuAction::GoToStage:
             g_bus.jump_stage = kStageIndex[choice.stage - 1];   // taken up at the top of the game's main loop
+            achievements::debug_skip();
             break;
         case MenuAction::ToggleFullscreen:
             // No display mode set: SDL uses borderless fullscreen at the desktop resolution.
@@ -7510,6 +8277,7 @@ int main(int argc, char** argv)
 
     update_cursor();
     bool running = true;
+    std::vector<int16_t> window_wav;                // --wav in a window
     while (running) {
         if (settings.vsync != vsync_on) {
             vsync_on = settings.vsync && SDL_GL_SetSwapInterval(1);
@@ -7626,7 +8394,7 @@ int main(int argc, char** argv)
         float ratio = locked && !fixed ? (float)(refresh / (per_frame * native_hz)) : 1.0f;
         if (audio) {
             static double drift = 0;                // the built-up part
-            const double queued_ms = SDL_GetAudioStreamQueued(audio) * 250.0 / g_sound.sample_rate();
+            const double queued_ms = SDL_GetAudioStreamQueued(audio) * 1000.0 / (audio_frame_bytes() * g_sound.sample_rate());
             if (!fast_forwarding)                   // the queue runs dry while muted: not a drift
                 drift = std::clamp(drift + (queued_ms - 50.0) * 1e-5 / 60.0, -0.015, 0.015);
             ratio *= (float)(1.0 + std::clamp((queued_ms - 50.0) / 50.0 * 0.01 + drift, -0.02, 0.02));
@@ -7655,6 +8423,9 @@ int main(int argc, char** argv)
                     act({bound == bindings::SaveState ? MenuAction::SaveState : MenuAction::LoadState}, running);
                     continue;
                 }
+            } else if (bound == bindings::Screenshot) {
+                screenshot_due = true;
+                continue;
             }
             if (event.type == SDL_EVENT_QUIT)
                 running = false;
@@ -7708,9 +8479,8 @@ int main(int argc, char** argv)
                     update_cursor();
                 } else if (bound == bindings::SaveState || bound == bindings::LoadState) {
                     act({bound == bindings::SaveState ? MenuAction::SaveState : MenuAction::LoadState}, running);
-                } else if (key == SDLK_F12) {
-                    settings.crt.enabled = !settings.crt.enabled;
-                    save_settings(settings);
+                } else if (bound == bindings::Screenshot) {
+                    screenshot_due = true;
 #ifndef NDEBUG
                 } else if (key == SDLK_F9) {
                     if (snapshot_dir.empty()) {
@@ -7803,7 +8573,7 @@ int main(int argc, char** argv)
 #else
         constexpr bool kCoopAvailable = true;
 #endif
-        const bool coop_allowed = kCoopAvailable && !g_bus.ram[0xFF29];
+        const bool coop_allowed = kCoopAvailable && !g_bus.ram[0xFF29] && !time_attack::active() && !g_ta_rom;
         const bool can_join = coop_allowed && !menu_open() && (g_bus.ram[0xF300] << 8 | g_bus.ram[0xF301]) == 0x0E
                               && !finale_running();
         static bool in_stage_1 = false;             // stage 1's play begins: the keyboard join hint
@@ -7828,6 +8598,12 @@ int main(int argc, char** argv)
         g_coop.update(g_gamepads, keyboard_free, can_join);
         if (join2_frame >= 0 && frames_run >= join2_frame && !g_coop.joined && can_join)
             g_coop.joined = true;                   // --join2 in a window (testing; no device of its own)
+        if (cheats_off_at >= 0 && frames_run >= cheats_off_at) {   // --cheats-off-at in a window
+            cheats_off_at = -1;
+            settings.cheats = Cheats{};
+            g_cheats = Cheats{};
+            build_rom();
+        }
         if (g_coop.joined && finale_white())
             g_coop.finale_leave();                  // the final boss's fade to white: alone from here
         static bool continue_p1 = false, continue_p2 = false;   // until a frame has run with them
@@ -7853,6 +8629,7 @@ int main(int argc, char** argv)
             // in the co-op image drew the co-op HUD again over it.
             g_bus.at_main_loop = [] {
                 build_rom();
+                coop_ring_switched(g_coop_rom);
                 if (!g_coop_rom)
                     coop_ended();
             };
@@ -7884,6 +8661,14 @@ int main(int argc, char** argv)
             std::printf(logged_stage ? "Stage %d\n" : "Out of the stages\n", logged_stage);
         }
         static const bool crash_report = !crash_log::last_crash().empty();
+        std::string rewind_keys;                    // (Rewind's tooltip)
+        {
+            const int key = bindings::g_bindings.at(bindings::Keyboard, 0, bindings::Rewind);
+            const int pad = bindings::g_bindings.at(bindings::Pad, 0, bindings::Rewind);
+            rewind_keys = key ? bindings::key_label(key) : "";
+            if (pad)
+                rewind_keys += (rewind_keys.empty() ? "" : " or ") + bindings::pad_label(pad);
+        }
         static std::string update_tag;
         if (update_tag.empty() && settings.check_for_updates && !(update_tag = update_available()).empty())
             menu_notice(("Update available! " + update_tag + " is out: see Game in the Menu").c_str(), 8.0);
@@ -7907,8 +8692,10 @@ int main(int argc, char** argv)
                         : settings.crt.enabled ? "Texture packs don't show with the CRT shader: switch it off to see the pack."
                         : hqx_on() ? "Texture packs don't show with an upscaler: set Upscaler to Off to see the pack."
                         : nullptr, &settings.smooth_animation, busy_corner,
-                        &settings.clear_fm, &settings.clean_psg, &settings.low_pass, &settings.stage4_storm,
-                        settings.save_slot, g_slot_labels, g_slot_pictures, states_blocked(), &settings.save_slots, crash_report}),
+                        &settings.clear_fm, &settings.clean_psg, &settings.low_pass, &settings.extra_channels, &settings.surround, &settings.surround_lfe, surround_channels, &settings.stage4_storm,
+                        settings.save_slot, g_slot_labels, g_slot_pictures, states_blocked(), &settings.save_slots, crash_report,
+                        &settings.rewind, &settings.rewind_seconds, rewind_keys.c_str(),
+                        &settings.color_vision, &settings.color_vision_strength, &settings.menu_size}),
             running);
         // Save and Load (Game, F5, F7) between game frames. A save waits while co-op's ROM
         // image is still to be switched (at the top of the game's main loop), so the state
@@ -7917,7 +8704,7 @@ int main(int argc, char** argv)
             state_request = 0;
             const int slot = settings.save_slot;
             char text[96];
-            g_mdplus_queued = music ? uint64_t(SDL_GetAudioStreamQueued(music) / 4) : 0;  // (16-bit stereo)
+            g_mdplus_queued = music ? uint64_t(SDL_GetAudioStreamQueued(music) / audio_frame_bytes()) : 0;
             if (const std::string path = state_path(slot); !path.empty() && write_state_file(path, save_machine(frames_run))) {
                 std::snprintf(text, sizeof(text), "Saved to slot %d", slot);
                 update_slot_label(slot);
@@ -7957,6 +8744,7 @@ int main(int argc, char** argv)
                 }
                 g_coop.state_loaded(g_coop_rom);
                 save_slots::state_loaded(g_bus, game);
+                achievements::assisted();
                 if (audio)
                     SDL_ClearAudioStream(audio);
                 if (music)
@@ -7969,21 +8757,31 @@ int main(int argc, char** argv)
             settings.quick = (int)Quick::Custom;    // one of its settings was changed by hand
             save_settings(settings);
         }
+        time_attack::set_quick_vanilla((Quick)settings.quick == Quick::Vanilla);
         g_clean_rock_edges = settings.clean_rock_edges;
         g_smooth_fades = settings.smooth_fades;
         g_smooth_water = settings.smooth_water;
         g_smooth_glass = settings.smooth_glass;
         g_smooth_animation = settings.smooth_animation;
+        color_vision::set(settings.color_vision, settings.color_vision_strength);
         save_slots::g_on = save_slots_forced >= 0 ? save_slots_forced == 1 : settings.save_slots;
         if (const char* notice = save_slots::notice())
+            menu_notice(notice, 4.0);
+        if (const char* notice = time_attack::notice())
             menu_notice(notice, 4.0);
         g_storm = g_storm_forced >= 0 ? g_storm_forced == 1 : settings.stage4_storm;
         g_sound.clear_fm = settings.clear_fm;
         g_sound.clean_psg = settings.clean_psg;
         g_sound.low_pass = settings.low_pass;
+        g_sound.voices.enabled = settings.extra_channels;
+        static int surround_check = 0;
+        if (surround_check++ % 30 == 0)
+            update_surround();
         apply_volume(settings);
-        touch_set_look({settings.touch_size, settings.touch_opacity, settings.touch_in, settings.touch_up});
+        touch_set_look({settings.touch_size, settings.touch_opacity, settings.touch_in, settings.touch_up,
+                        std::clamp(settings.touch_rewind_corner, 0, 3)});
         g_vdp.sprite_limit = !settings.remove_sprite_limit;
+        time_attack_overrides();                    // (a Vanilla run: the graphics enhancements off again)
         if ((scrolling_smoothly() && !hqx_on()) != (g_scale > 1))
             set_smooth_scroll(scrolling_smoothly() && !hqx_on());
         if ((scrolling_smoothly() && hqx_on()) != g_layered) {
@@ -8005,17 +8803,99 @@ int main(int argc, char** argv)
             g_gpu_hold = false;
 
         const uint8_t buttons = player1 | touch_buttons() | (g_coop.p2_start_to_game ? BTN_START : 0);
-        // Fast forward: held, with the menu closed, while a story scene plays (is_cutscene_state).
-        // The touch controls show their >> button only then.
-        const bool in_scene = is_cutscene_state(g_bus.ram);
+        {
+            static uint8_t before = 0;              // a Time Attack replay: Start pauses it, B stops it
+            if (time_attack::replaying() && !menu_open()) {
+                if (buttons & ~before & BTN_START)
+                    time_attack::pause_replay();
+                if (buttons & ~before & BTN_B)
+                    time_attack::stop_replay();
+            }
+            before = buttons;
+        }
+        // Fast forward: held, with the menu closed, while a story scene plays (is_cutscene_state)
+        // or a Time Attack replay. The touch controls show their >> button only then.
+        const bool replay_paused = time_attack::replay_paused();
+        const bool in_scene = is_cutscene_state(g_bus.ram) || (time_attack::replaying() && !replay_paused);
         touch_show_fast_forward(in_scene);
         bool fast_forward_held = (keyboard_free && keyboard_fast_forward()) || (!pad_held_over && gamepad_fast_forward())
                                  || touch_fast_forward();
         for (const auto& [first, last] : fast_forwards)  // --fast-forward works in a window too
             fast_forward_held |= pictures_shown >= first && pictures_shown <= last;
         fast_forwarding = fast_forward_held && !menu_open() && in_scene;
+        // The game's sound for one frame (just run): to the stream, faded in or out (fade 1, -1).
+        static bool audio_fade_in = false;          // (the first frame after a rewind)
+        auto put_audio = [&](int fade) {
+#ifdef COI_TIMING_LOG
+            {
+                const int queued = SDL_GetAudioStreamQueued(audio);
+                g_audio_min = std::min(g_audio_min, queued);
+                g_audio_max = std::max(g_audio_max, queued);
+                if (queued > max_queued * audio_frame_bytes())
+                    g_audio_clears++;
+            }
+#endif
+            if (SDL_GetAudioStreamQueued(audio) > max_queued * audio_frame_bytes())
+                SDL_ClearAudioStream(audio);
+            if (surround_channels) {
+                surround_audio.clear();
+                mix_surround(game_surround, surround_audio);
+            }
+            std::vector<int16_t>& heard = surround_channels ? surround_audio : g_audio;
+            if (fade)
+                fade_audio(heard, surround_channels ? surround_channels : 2, fade > 0);
+            SDL_PutAudioStreamData(audio, heard.data(), (int)(heard.size() * sizeof(int16_t)));
+            if (!wav_path.empty())                  // --wav in a window: what was queued (testing)
+                window_wav.insert(window_wav.end(), heard.begin(), heard.end());
+        };
+        // Rewind (rewind.h): held, with the menu closed, each picture goes further back; let go,
+        // the game plays on from the frame shown. Its sound fades out as it begins and back in
+        // after; MD+'s music fades over a few pictures and picks up where the frame shown had it.
+        g_rewind_on = settings.rewind || time_attack::replaying();
+        g_history.keep = std::max(1, std::clamp(settings.rewind_seconds, 10, 600) * 60 / g_history.interval);
+        {
+            // The touch Rewind button: from the first stage on, not over the boot, the Sega logo,
+            // the title, the options or the opening story (nor after a game over, back there).
+            static bool in_game = false;
+            const int state = g_bus.ram[0xF300] << 8 | g_bus.ram[0xF301];
+            if (state <= 0x0A || state == 0x12 || state == 0x18 || state == 0x1A || state == 0x28 || state == 0x2A)
+                in_game = false;
+            else if (current_stage())
+                in_game = true;
+            touch_show_rewind((settings.rewind && !states_blocked() && in_game) || time_attack::replaying());
+        }
+        bool rewind_held = (keyboard_free && keyboard_rewind()) || (!pad_held_over && gamepad_rewind()) || touch_rewind();
+        for (const auto& [first, last] : rewind_holds)   // --rewind-hold (testing)
+            rewind_held |= pictures_shown >= first && pictures_shown <= last;
+        rewind_held = rewind_held && g_rewind_on && !menu_open() && !fast_forwarding && !rewind_blocked();
+        if (rewind_held && running) {
+            if (due > 0 && !g_rp.active && rewind_can_start(frames_run)) {
+                std::vector<uint8_t> start = save_machine(frames_run);
+                time_attack::set_rewinding(true);   // (a replay's clock: put back as Rewind ends)
+                achievements::assisted();
+                g_draw_off = true;                  // one more frame, heard fading out
+                run_frame(pixels.data());
+                g_draw_off = false;
+                if (audio)
+                    put_audio(-1);
+                rewind_start(frames_run, std::move(start));
+            }
+            if (due > 0 && g_rp.active) {        // (a picture with no game frame due: as it was)
+                // 1 frame a picture at first, then 2, then 4: a minute back takes about 20 s.
+                const int speed = g_rp.pictures < 60 ? 1 : g_rp.pictures < 240 ? 2 : 4;
+                rewind_tick(pixels.data(), speed * due);
+            }
+        } else if (g_rp.active) {
+            frames_run = rewind_end();
+            audio_fade_in = true;
+            if (music)
+                SDL_ClearAudioStream(music);        // (silent by now, or nearly: MD+ starts again from the frame shown)
+        }
+        const bool rewinding = g_rp.active;
+        static float rewind_music = 1.0f;           // MD+'s fade for Rewind
+        rewind_music = std::clamp(rewind_music + (rewinding ? -0.25f : 0.25f), 0.0f, 1.0f);
         static float music_gain = 1.0f;             // the MD+ stream's
-        if (const float gain = fast_forwarding ? 0.0f : g_sound.music_gain; music && gain != music_gain) {
+        if (const float gain = (fast_forwarding || replay_paused ? 0.0f : g_sound.music_gain) * rewind_music; music && gain != music_gain) {
             SDL_SetAudioStreamGain(music, gain);
             music_gain = gain;
         }
@@ -8027,16 +8907,20 @@ int main(int argc, char** argv)
         const size_t variants_start = g_native_variants.size();
 #endif
 #endif
-        for (int i = 0; i < due && running; i++) {
-          const int steps = fast_forwarding && is_cutscene_state(g_bus.ram) ? kFastForward : 1;
+        rumble::set_enabled(settings.rumble > 0);
+        bindings::set_stick_deadzone(settings.stick_deadzone);
+        for (int i = 0; i < due && running && !rewinding && !replay_paused; i++) {
+          const bool fast = is_cutscene_state(g_bus.ram) || time_attack::replaying();
+          const int steps = fast_forwarding && fast ? kFastForward : 1;
           for (int step = 0; step < steps && running; step++) {
-            if (step > 0 && !is_cutscene_state(g_bus.ram))
-                break;                              // the scene ended within the picture
+            if (step > 0 && !is_cutscene_state(g_bus.ram) && !time_attack::replaying())
+                break;                              // the scene (or the replay) ended within the picture
             g_bus.buttons = buttons | easy_bounce_buttons();
+            const uint8_t bounce2 = easy_bounce_buttons2();
             // Player 2 for the game's side: buttons at $FFFFFF30 (Bus::buttons' bits, Start left
             // out), joined at $FFFFFF31. Left alone while nobody has joined.
             if (g_coop.joined || g_bus.ram[0xFF31]) {
-                g_bus.ram[0xFF30] = g_coop.joined ? g_coop.p2_buttons : 0;
+                g_bus.ram[0xFF30] = g_coop.joined ? g_coop.p2_buttons | bounce2 : 0;
                 g_bus.ram[0xFF31] = g_coop.joined;
                 // coop.asm: the bubble buttons, a continue, Player 1 back before Player 2 leaves.
                 g_bus.ram[0xFF32] = g_coop.joined && g_coop.p1_bubble;
@@ -8052,17 +8936,28 @@ int main(int argc, char** argv)
                     for (const Press& p : presses2)
                         if (frames_run >= p.first && frames_run <= p.last)
                             p2 |= p.button;
-                    g_bus.ram[0xFF30] = p2 & (uint8_t)~BTN_START;
+                    g_bus.ram[0xFF30] = (p2 | bounce2) & (uint8_t)~BTN_START;
                 }
             }
             for (const Press& p : presses)          // --press works in a window too
                 if (frames_run >= p.first && frames_run <= p.last)
                     g_bus.buttons |= p.button;
             for (const auto& [f, stage] : stage_jumps)  // --go-to-stage works in a window too
-                if (frames_run == f)
+                if (frames_run == f) {
                     g_bus.jump_stage = kStageIndex[stage - 1];
+                    achievements::debug_skip();
+                }
             g_overscan_wanted = settings.coop_camera && g_coop_rom && g_bus.ram[0xFC00];
+            if (time_attack_between_frames(frames_run)) {
+                if (audio)
+                    SDL_ClearAudioStream(audio);
+                if (music)
+                    SDL_ClearAudioStream(music);
+            }
+            time_attack_frame_input(frames_run);
+            rewind_record(frames_run);
             run_frame(pixels.data());
+            achievements_after_frame();
             frames_run++;            fps_run++;
             stage_picture |= save_slots::picture_due();
             {
@@ -8081,7 +8976,9 @@ int main(int argc, char** argv)
                 f.play_lines = (g_vdp.reg[18] & 0x80) && window_line > 0 ? window_line : Vdp::kScreenHeight;
                 f.extra_rows = g_overscan ? kOverscanRows : 0;
                 f.view_top = g_overscan ? g_overscan_above : 0;
-                g_coop_zoom.step(g_bus.ram, zoom_on, f);
+                // Stage 8's flip (GameState $10) with Player 2 in: the usual view at once.
+                const bool flip = g_coop_rom && g_bus.ram[0xFC00] && (g_bus.ram[0xF300] << 8 | g_bus.ram[0xF301]) == 0x10;
+                g_coop_zoom.step(g_bus.ram, zoom_on, f, flip);
             }
             if (show_state) {
                 static int shown = -1;
@@ -8094,23 +8991,27 @@ int main(int argc, char** argv)
                 }
             }
             if (audio && !fast_forwarding) {        // muted while fast-forwarding
-#ifdef COI_TIMING_LOG
-                {
-                    const int queued = SDL_GetAudioStreamQueued(audio);
-                    g_audio_min = std::min(g_audio_min, queued);
-                    g_audio_max = std::max(g_audio_max, queued);
-                    if (queued > max_queued)
-                        g_audio_clears++;
-                }
-#endif
-                if (SDL_GetAudioStreamQueued(audio) > max_queued)
-                    SDL_ClearAudioStream(audio);
-                SDL_PutAudioStreamData(audio, g_audio.data(), (int)(g_audio.size() * sizeof(int16_t)));
+                put_audio(audio_fade_in ? 1 : 0);
+                audio_fade_in = false;
             }
           }
         }
+        {
+            // Each player's controller: the one Player 1 last used, unless it was the keyboard or
+            // the touch controls, and Player 2's own.
+            SDL_JoystickID pads[2] = {};
+            if (g_coop.p1_last.kind == CoopInput::Device::Pad && !touch_shown())
+                pads[0] = g_coop.p1_last.pad;
+            if (g_coop.joined && g_coop.p2.kind == CoopInput::Device::Pad)
+                pads[1] = g_coop.p2.pad;
+            const bool in_front = SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS;
+            rumble::output(pads, in_front && !menu_open() && !fast_forwarding, settings.rumble);
+        }
         pictures_shown++;
-        g_mdplus.feed(music);
+        if (!rewinding || rewind_music > 0.0f)     // (Rewind: MD+'s music fading, then none)
+            g_mdplus.feed(music, surround_channels ? &music_surround : nullptr);
+        else if (music && SDL_GetAudioStreamQueued(music) > 0)
+            SDL_ClearAudioStream(music);
 #ifdef COI_TIMING_LOG
         const Uint64 timing_emulated = SDL_GetTicksNS();
         g_gpu_timer.begin();
@@ -8184,6 +9085,15 @@ int main(int argc, char** argv)
             save_slot_picture(display, picture_slot);
             picture_slot = 0;
         }
+        if (screenshot_due) {                       // the picture as shown, without the menu or notices
+            screenshot_due = false;
+            std::vector<uint8_t> rgba;
+            int w = 0, h = 0;
+            display.read_window_rgba(rgba, w, h);
+            screenshot::save(std::move(rgba), w, h, current_stage());
+        }
+        if (const char* saved = screenshot::result())
+            menu_notice(saved, 2.0);
         menu_render();
 #ifndef NDEBUG
         if (!snapshot_picture.empty()) {            // F9's picture (see above)
@@ -8198,6 +9108,21 @@ int main(int argc, char** argv)
             snapshot_picture.clear();
         }
 #endif
+        if (capture_first >= 0 && frames_run >= capture_first) {   // --capture-every
+            static int picture = 0;
+            std::vector<uint8_t> rgb;
+            int w, h;
+            display.read_window(rgb, w, h);
+            char name[64];
+            std::snprintf(name, sizeof(name), "/p%06d_f%d.ppm", picture++, (int)frames_run);
+            if (FILE* f = std::fopen((capture_dir + name).c_str(), "wb")) {
+                std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+                std::fwrite(rgb.data(), 1, rgb.size(), f);
+                std::fclose(f);
+            }
+            if (frames_run > capture_last)
+                running = false;
+        }
         if (capture_frame >= 0 && frames_run >= capture_frame) {
             std::vector<uint8_t> rgb;
             int w, h;
@@ -8267,7 +9192,7 @@ int main(int argc, char** argv)
                         pictures / seconds, games / seconds, emulate / per_game,
                         g_time_video / per_game, g_time_cpu / per_game, g_time_sound / per_game,
                         draw / 1e6 / pictures, swap / 1e6 / pictures, refresh, (int)was_counted, g_lock_changes,
-                        g_audio_min * 250.0 / g_sound.sample_rate(), g_audio_max * 250.0 / g_sound.sample_rate(),
+                        g_audio_min * 1000.0 / (audio_frame_bytes() * g_sound.sample_rate()), g_audio_max * 1000.0 / (audio_frame_bytes() * g_sound.sample_rate()),
                         g_audio_clears, g_gpu_timer.count ? g_gpu_timer.total / 1e6 / g_gpu_timer.count : 0.0,
                         g_gpu_timer.longest / 1e6, late, longest_gap / 1e6);
                 g_gpu_timer.total = g_gpu_timer.longest = 0;
@@ -8306,6 +9231,8 @@ int main(int argc, char** argv)
         // (a little behind: no wait, so the next pictures catch up and the pace holds)
     }
 
+    if (!wav_path.empty())
+        write_wav(wav_path.c_str(), window_wav, g_sound.sample_rate(), surround_channels ? surround_channels : 2);
     if (audio)
         SDL_PauseAudioDevice(audio_device);
     // Destroying the contexts while the build's thread is in the driver crashes there (NVIDIA
@@ -8313,6 +9240,7 @@ int main(int argc, char** argv)
     // with its process, back to what was there before.)
     if (gpu_shader::abandon())
         crash_log::end_process(0);
+    screenshot::finish();
     menu_shutdown();
     gpu_vdp_report();
     if (g_gpu)
@@ -8324,6 +9252,7 @@ int main(int argc, char** argv)
         SDL_DestroyAudioStream(music);
     if (audio_device)
         SDL_CloseAudioDevice(audio_device);
+    rumble::stop();
     for (SDL_Gamepad* pad : g_gamepads)
         SDL_CloseGamepad(pad);
     SDL_GL_DestroyContext(gl);

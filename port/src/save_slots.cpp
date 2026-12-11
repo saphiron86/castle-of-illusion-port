@@ -14,10 +14,12 @@
 #include "bus.h"
 #include "stages.h"
 #include "state_io.h"
+#include "time_attack.h"
 
 namespace save_slots {
 
 bool g_on = false;
+bool g_quiet = false;
 
 namespace {
 
@@ -35,7 +37,8 @@ constexpr int kState = 0xF300, kHeld = 0xF308, kPressed = 0xF309, kRow = 0xF41E;
 constexpr int kCameraB = 0xFAC0;                    // word: plane B's vertical scroll (VInt sends it)
 constexpr int kMickey = 0xD400;                     // the cursor's object
 
-enum Screen : uint8_t { None, First, NewSlots, LoadSlots, Sure, Options };
+enum Screen : uint8_t { None, First, NewSlots, LoadSlots, Sure, Options };   // (6 on: Time Attack's)
+constexpr int kFirstRows = 4;                      // New Game, Load Game, No Save, Time Attack
 
 int word(const Bus& bus, int a) { return bus.ram[a] << 8 | bus.ram[a + 1]; }
 void set_word(Bus& bus, int a, int v)
@@ -105,6 +108,7 @@ struct Slot {
 std::string g_folder;
 uint64_t g_cartridge = 0;
 Slot g_slots[kSlots];
+bool g_resave = false;                              // the next stage start saves (see rewound)
 const char* g_notice = nullptr;
 
 // The picture still to take: of slot g_picture_slot's game, once g_picture_wait frames of play
@@ -224,7 +228,7 @@ constexpr int kRows = 28, kColumns = 40;
 constexpr int kBoxColumn = 5, kBoxWidth = 34;
 constexpr int kSlotHeight = 8, kChoiceHeight = 5;   // a slot's box, and one for a single line
 constexpr int kSlotRows[3] = {1, 10, 19};           // the slots' boxes
-constexpr int kChoiceRows[3] = {2, 11, 20};         // the first screen's
+constexpr int kChoiceRows[kFirstRows] = {2, 8, 14, 20};    // the first screen's
 constexpr int kSureRows[3] = {1, 12, 19};           // the slot to be replaced, No, Yes
 constexpr int kGrey = 0x6000;                       // palette line 3 (save_slots.asm)
 constexpr int kPictureColumn = 21;
@@ -241,6 +245,9 @@ void put(Bus& bus, int y, int column, const std::string& text, int attributes = 
         else if (c == '?') tile = 0x34;
         else if (c == '-') tile = 0x3A;
         else if (c == ':') tile = 0x3B;
+        else if (c == '.') tile = 0x36;
+        else if (c == '<') tile = 0x01;            // (save_slots.asm's arrows)
+        else if (c == '>') tile = 0x02;
         set_word(bus, map + (row * kColumns + column++) * 2, tile | attributes);
     }
 }
@@ -253,6 +260,8 @@ void put_centred(Bus& bus, int y, const std::string& text, int attributes = 0)
 // Mickey's height on his swing beside the middle of a screen's box (his object's Y: his feet).
 int mickey_y(int screen, int row)
 {
+    if (screen > Options)
+        return time_attack::cursor_y(screen, row);
     const int middle = screen == First ? kChoiceRows[row] * 8 + kChoiceHeight * 4
                      : screen == Sure && row > 0 ? kSureRows[row] * 8 + kChoiceHeight * 4
                                                  : kSlotRows[row] * 8 + kSlotHeight * 4;
@@ -356,8 +365,8 @@ void draw_screen(Bus& bus)
     std::fill(bus.ram + kMap, bus.ram + kMap + 2 * kRows * kColumns * 2, (uint8_t)0);
     set_word(bus, kCameraB, 4);
     if (screen == First) {
-        static const char* const kChoices[3] = {"NEW GAME", "LOAD GAME", "NO SAVE"};
-        for (int i = 0; i < 3; i++) {
+        static const char* const kChoices[kFirstRows] = {"NEW GAME", "LOAD GAME", "NO SAVE", "TIME ATTACK"};
+        for (int i = 0; i < kFirstRows; i++) {
             box(bus, kChoiceRows[i], kChoiceHeight);
             put_centred(bus, kChoiceRows[i] * 8 + kChoiceHeight * 4 - 4, kChoices[i], choosable(First, i) ? 0 : kGrey);
         }
@@ -381,12 +390,7 @@ void draw_screen(Bus& bus)
 // the slots' are), so a short one starts with the speed that takes it there.
 void move_to(Bus& bus, int row)
 {
-    const int y = mickey_y(bus.ram[kScreen], row), away = std::abs(y - (int16_t)word(bus, kMickey + 0x14));
-    const double speed = away < 32 ? 0.5 * std::sqrt(std::min(away, 14)) + 0.25 : 0;
-    bus.ram[kRow] = (uint8_t)row;
-    set_word(bus, kMickey + 0x36, y);
-    set_long(bus, kMickey + 0x1C, (uint32_t)(speed * 65536));
-    bus.ram[kMickey + 3] = 4;
+    screen::swing_to(bus, row, mickey_y(bus.ram[kScreen], row));
 }
 
 void show(Bus& bus, Screen screen, int row)
@@ -457,7 +461,8 @@ void load(Bus& bus, int slot)
 void run_screen(Bus& bus)
 {
     const Screen screen = (Screen)bus.ram[kScreen];
-    const int row = bus.ram[kRow] % 3;
+    const int rows = screen == First ? kFirstRows : 3;
+    const int row = bus.ram[kRow] % rows;
     const uint8_t pressed = bus.ram[kPressed], held = bus.ram[kHeld];
     if (pressed & BTN_B) {
         switch (screen) {
@@ -478,7 +483,9 @@ void run_screen(Bus& bus)
         case First:
             for (int i = 0; i < kSlots; i++)
                 read_slot(i);
-            if (row == 2)
+            if (row == 3)
+                time_attack::open_menu(bus);
+            else if (row == 2)
                 to_options(bus, 0);
             else if (row == 0)
                 show(bus, NewSlots, first_empty_slot());
@@ -519,7 +526,7 @@ void run_screen(Bus& bus)
     if (direction == BTN_UP || direction == BTN_DOWN) {
         int to = row;
         do
-            to = (to + (direction == BTN_UP ? 2 : 1)) % 3;
+            to = (to + (direction == BTN_UP ? rows - 1 : 1)) % rows;
         while (to != row && !choosable(screen, to));
         if (to != row)
             move_to(bus, to);
@@ -549,7 +556,7 @@ void stage_start(Bus& bus)
     g_picture_slot = -1;
     const int slot = bus.ram[kGameSlot] - 1;
     const uint32_t game = long_at(bus, kGameId);
-    if (!g_on || slot < 0 || slot >= kSlots || game == 0)
+    if (!g_on || g_quiet || slot < 0 || slot >= kSlots || game == 0)
         return;
     if (bus.ram[0xF40A] || bus.ram[0xFF1E] || (bus.ram[0xF40F] & 1))
         return;                                     // the demo, Boss Rush; after a lost try
@@ -557,8 +564,9 @@ void stage_start(Bus& bus)
     if (stage == 0)
         return;
     Slot& s = g_slots[slot];
-    if (s.kind == Kind::Good && s.game == game && s.stage() == stage)
+    if (s.kind == Kind::Good && s.game == game && s.stage() == stage && !g_resave)
         return;
+    g_resave = false;
     const Slot old = s;
     s.kind = Kind::Good;
     s.game = game;
@@ -653,7 +661,9 @@ void main_loop(Bus& bus)
         break;
     case 0x08:                                      // the options screen, about to be set up
         clear_game(bus);
-        if (!g_on) {
+        if (bus.ram[kScreen] > Options) {
+            break;                                  // Time Attack's screens (time_attack.cpp)
+        } else if (!g_on) {
             clear_scratch(bus);
         } else if (bus.ram[kScreen] != Options) {
             for (int i = 0; i < kSlots; i++)
@@ -694,8 +704,23 @@ uint32_t game_id(const Bus& bus)
     return bus.ram[kGameSlot] ? long_at(bus, kGameId) : 0;
 }
 
+void rewound(Bus& bus)
+{
+    const int slot = bus.ram[kGameSlot] - 1;
+    const uint32_t game = long_at(bus, kGameId);
+    if (slot < 0 || slot >= kSlots || game == 0)
+        return;
+    const Slot& s = g_slots[slot];
+    const int stage = stage_number(word(bus, 0xFF42));
+    // Back before the stage saved: reaching its start again is a new arrival (not a try or a
+    // continue used), so it saves what the player has then.
+    if (s.kind == Kind::Good && s.game == game && stage != s.stage())
+        g_resave = true;
+}
+
 void state_loaded(Bus& bus, uint32_t before)
 {
+    g_resave = false;
     g_picture_slot = -1;
     g_picture_due = false;
     const uint32_t id = game_id(bus);
@@ -777,5 +802,50 @@ const char* notice()
     g_notice = nullptr;
     return n;
 }
+
+namespace screen {
+
+void clear(Bus& bus)
+{
+    std::fill(bus.ram + kMap, bus.ram + kMap + 2 * kRows * kColumns * 2, (uint8_t)0);
+    set_word(bus, kCameraB, 4);
+}
+
+void put(Bus& bus, int y, int column, const std::string& text, int attributes)
+{
+    save_slots::put(bus, y, column, text, attributes);
+}
+
+void put_centred(Bus& bus, int y, const std::string& text, int attributes)
+{
+    save_slots::put_centred(bus, y, text, attributes);
+}
+
+void box(Bus& bus, int row, int height)
+{
+    save_slots::box(bus, row, height);
+}
+
+void drawn(Bus& bus)
+{
+    bus.ram[kDirty] = 1;
+}
+
+void swing_to(Bus& bus, int row, int y)
+{
+    const int away = std::abs(y - (int16_t)word(bus, kMickey + 0x14));
+    const double speed = away < 32 ? 0.5 * std::sqrt(std::min(away, 14)) + 0.25 : 0;
+    bus.ram[kRow] = (uint8_t)row;
+    set_word(bus, kMickey + 0x36, y);
+    set_long(bus, kMickey + 0x1C, (uint32_t)(speed * 65536));
+    bus.ram[kMickey + 3] = 4;
+}
+
+void back_to_first(Bus& bus, int row)
+{
+    show(bus, First, row);
+}
+
+}  // namespace screen
 
 }  // namespace save_slots

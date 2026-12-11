@@ -16,11 +16,14 @@ F1, or the Back (View) button on a controller, shows or hides a menu bar over th
 **Reset** (Ctrl+R)
 : Restarts the game as if the console were switched off and on, dropping any stage chosen with `--stage` or the Debug menu.
 
+**Time Attack**
+: Opens [Time Attack](time-attack.md)'s menu, stopping the game being played. It is also the New Game screen's fourth row when Save Slots is on.
+
 **Save** (F5, or hold View and press LB on a controller)
-: Saves the game as it is at that moment to the save slot chosen under Save Slot, replacing what the slot held. A message at the top of the screen says which slot. Off (greyed out) during Boss Rush and in a Hardcore game, which are meant to be played through.
+: Saves the game as it is at that moment to the save slot chosen under Save Slot, replacing what the slot held. A message at the top of the screen says which slot. Off (greyed out) during Boss Rush, a Hardcore game and a Time Attack run, which are meant to be played through.
 
 **Load** (F7, or hold View and press RB)
-: Goes back to the game saved in the chosen slot, exactly as it was: the stage, Mickey, the enemies, the music, and in co-op both players. Your Video, Enhancements and cheat settings stay as they are now. A state saved in co-op loaded while you play alone brings Player 2 back out until they press Start to join again; a state saved alone loaded in co-op leaves Player 2 out. A state saved with the MD+ Soundtrack on switches it on again (it needs the same pack), and one saved with it off switches it off. The port refuses a state saved with another ROM or by an incompatible version of the port, and says so. Off during Boss Rush and in a Hardcore game.
+: Goes back to the game saved in the chosen slot, exactly as it was: the stage, Mickey, the enemies, the music, and in co-op both players. Your Video, Enhancements and cheat settings stay as they are now. A state saved in co-op loaded while you play alone brings Player 2 back out until they press Start to join again; a state saved alone loaded in co-op leaves Player 2 out. A state saved with the MD+ Soundtrack on switches it on again (it needs the same pack), and one saved with it off switches it off. The port refuses a state saved with another ROM or by an incompatible version of the port, and says so; a state saved in co-op usually loads only in the version that saved it. Off during Boss Rush, in a Hardcore game and in a Time Attack run.
 
 **Save Slot**
 : Five slots, each shown with the stage and the time it was saved (or Empty). Hovering over a slot (or moving to it with a controller) shows a picture of the game as it was saved: a quarter of the window across in a small window, down to a sixth in a large one. The slot chosen is the one Save and Load use, and it is remembered between runs. The states and their pictures (`slotN.state`, `slotN.ppm`) are kept in a `states` folder beside the settings file (Debug > Open Settings Folder); on Android, in the app's own storage.
@@ -28,19 +31,30 @@ F1, or the Back (View) button on a controller, shows or hides a menu bar over th
 On a controller, the View button opens and closes the menu when you let go of it, so that it can also be held for Save (LB) and Load (RB); the menu then stays as it was.
 
 **Save Slots**
-: On by default. Start at the title screen then opens a screen with New Game, Load Game and No Save, and the port saves your progress by itself in one of three slots. Down and up move, C or Start chooses, and B goes back. Off (as in the Vanilla setting), Start goes to the game's own options screen and nothing is saved. These slots are separate from the five of Save and Load above.
+: On by default. Start at the title screen then opens a screen with New Game, Load Game, No Save and [Time Attack](time-attack.md), and the port saves your progress by itself in one of three slots. Down and up move, C or Start chooses, and B goes back. Off (as in the Vanilla setting), Start goes to the game's own options screen and nothing is saved. These slots are separate from the five of Save and Load above.
 : **New Game** asks which slot to use (and, for one that holds a game, whether you are sure: it is replaced only when the new game's first stage starts), then goes on to the game's options screen. **Load Game** goes straight to the stage the slot holds; it is greyed out while there is nothing to load. **No Save** goes to the options screen, and that game isn't saved.
 : A game is saved at the start of every stage: the stage, difficulty, controls, score, power, items, tries, continues and library gems as they were there, so loading always resumes at the stage's start. Losing a try or the whole game saves nothing, so after a game over the slot still holds the last stage you reached. Each slot shows its level, stage, difficulty, the date and time, and a picture from the stage. In co-op, Player 2 rejoins with Start after loading.
 : A Hardcore game's save is deleted as soon as its one try is lost. Boss Rush games are never saved: a slot chosen for one keeps what it held. Going to a stage from the Debug menu stops the saving for the rest of that game, and so does loading a save state made in a different one. The saves (`slotN.save`) are kept in a `saves` folder beside the settings file and belong to the ROM they were made with; one that is damaged, from another ROM or from a newer version of the port says so, can't be loaded and is left alone unless you start a new game there.
 
+**Screenshots** (F12, or the Share button on a controller)
+: Saves a picture of the game as it is on screen, with widescreen, the upscaler, the CRT shader and a texture pack as they are, but without the menu or messages. A message at the top of the screen says when it is saved. The pictures are PNG files named by the date, time and stage (`coi_YYYY-MM-DD_HH-MM-SS_stageNN.png`), in a `screenshots` folder beside the settings file (Debug > Open Settings Folder); on Android, in `Android/data/<app>/files/screenshots` on the phone's storage, which a file manager or a computer connected by USB can reach. The Share button is the one on Xbox Series, PlayStation 5 (Create) and Switch Pro (Capture) controllers; on Windows the Xbox Game Bar may also react to it. Controls... > Shortcuts changes the key and button.
+
 **Controls...**
 : A window for choosing the keys and controller buttons. Select one (with the mouse, a controller or the keyboard) and press the key or button it should be; Escape or the View button cancels, and so does waiting ten seconds. Delete, or Y on a controller, clears the one selected. When the key or button was already another's, the two swap (or the other is left with nothing set, and the window says so).
-: **Player 1** and **Player 2** hold the D-pad, A, B, C, Start and co-op's bubble. Player 2's are for two-player co-op: the keyboard's second layout, and the controller Player 2 plays on (joining is Player 2's Start). Every other controller uses Player 1's. The left stick always moves as the D-pad does. The triggers and the right stick can be chosen as buttons too. **Shortcuts** holds the menu (an extra key or button), fast forward, Save and Load.
+: **Player 1** and **Player 2** hold the D-pad, A, B, C, Start and co-op's bubble. Player 2's are for two-player co-op: the keyboard's second layout, and the controller Player 2 plays on (joining is Player 2's Start). Every other controller uses Player 1's. The left stick always moves as the D-pad does. The triggers and the right stick can be chosen as buttons too. **Shortcuts** holds the menu (an extra key or button), fast forward, Save, Load, Screenshot and Rewind.
 : F1 and the View button (Back on Android) always open the menu and can't be given another use, so the menu can always be reached; View + LB and View + RB always save and load, and the other F-key shortcuts stay as they are. Moving in the menu itself isn't changed, and neither is an Android TV remote. **Reset All to Defaults** puts every key and button back.
-: **Touch** (while the on-screen controls are in use): the on-screen controls' size and opacity, and how far the D-pad and A, B and C are moved in from the sides and up from the bottom. They show behind the window as you change them.
+: **Touch** (while the on-screen controls are in use): the on-screen controls' size and opacity, and how far the D-pad and A, B and C are moved in from the sides and up from the bottom, and the corner the Rewind button (<<) sits in: bottom right (the default), bottom left, top left or top right. Bottom right, it gives way to the fast forward button during the story scenes. They show behind the window as you change them.
 
 **Volume**
 : Master, Music (the game's music and an MD+ soundtrack) and Sound Effects (the game's effects and stage 4's thunder), each from 0 to 100%. At 100% the sound is exactly the game's own.
+
+**Rumble Intensity**
+: How strongly the controller rumbles, from 0 (off) to 100%; 70% at first. Letting go of the slider gives a short pulse at the new strength. Greyed out while no controller that can rumble is connected. Quick Settings leaves it alone, so it also stays as it is in Vanilla.
+: Mickey's own moments: being hurt, losing a try, bouncing on an enemy, stage 7's springs, landing from a long fall, beating an enemy with a thrown item, stage 12's current, and (lightly) an extra try, a star or a gem. The stage's: the game's own screen shakes, heavy things landing, giant apples and boulders rolling nearby, boss hits and defeats, and stage 4's thunder.
+: Only the controller being played with rumbles, not while the keyboard or the touch controls are in use. In co-op, each player feels what happens to their own Mickey, and both feel the stage. The rumble only watches the game: how it plays doesn't change. `--rumble-log FILE` writes every event with its game frame (headless too).
+
+**Stick Deadzone**
+: How far a controller's stick must be pushed before it counts, from 10% to 90% of its travel; 40% at first. Lower reacts to a lighter push; higher ignores a worn stick's drift. It is for the left stick, which moves Mickey like the D-pad, and the right stick's directions when they are given a use in Controls. Quick Settings leaves it alone.
 
 **Get the Update** (only when there is one)
 : Opens the project's releases page on GitHub in your browser. It appears when the update check has found a release newer than the one you are running, which a message at the top of the screen also announces at start-up.
@@ -54,13 +68,13 @@ On a controller, the View button opens and closes the menu when you let go of it
 ## Quick Settings
 
 **Enhanced** (F2)
-: Widescreen and every graphics enhancement at its default: Smooth Swinging, Smooth Scrolling, Clean Rock Edges, Smooth Fades, Smooth Water, Smooth Glass, Remove Sprite Limit, Smooth Animation, Weather - Stage 4 and Save Slots on; Upscaler, Scanlines and the CRT shader off; Clear FM and Clean PSG on, Model 1 Low-Pass off. This is the setting on first launch.
+: Widescreen and every graphics enhancement at its default: Smooth Swinging, Smooth Scrolling, Clean Rock Edges, Smooth Fades, Smooth Water, Smooth Glass, Remove Sprite Limit, Smooth Animation, Weather - Stage 4, Save Slots and Rewind on; Easy Bounce Attack, Upscaler, Scanlines and the CRT shader off; Extra Sound Channels, Clear FM and Clean PSG on, Model 1 Low-Pass off. This is the setting on first launch.
 
 **Vanilla** (F3)
-: The original game: 4:3, with all of those enhancements, the Upscaler, Scanlines, the CRT shader and the sound enhancements (Clear FM, Clean PSG, Model 1 Low-Pass) and Save Slots off.
+: The original game: 4:3, with all of those enhancements, the Upscaler, Scanlines, the CRT shader and the sound enhancements (Extra Sound Channels, Surround, Clear FM, Clean PSG), Save Slots, Rewind and Easy Bounce Attack off, and Model 1 Low-Pass on, as the original console sounded.
 
 **Custom** (F4)
-: Your own choices for those settings, as they were before you last picked Enhanced or Vanilla. Changing any of them yourself switches to Custom. Quick Settings leaves the other Video settings, Gameplay, MD+ Soundtrack, the controls, the volume and the cheats alone.
+: Your own choices for those settings, as they were before you last picked Enhanced or Vanilla. Changing any of them yourself switches to Custom. Quick Settings leaves the other Video settings, the rest of Gameplay, MD+ Soundtrack, the controls, the volume, the rumble and the cheats alone.
 
 ## Video
 
@@ -82,6 +96,13 @@ On a controller, the View button opens and closes the menu when you let go of it
 **Show FPS**
 : A counter in the top right: pictures shown per second, and game frames per second when they differ. `--show-fps` shows it for one run.
 
+**Menu Size**
+: The size of the menu, its windows (Controls, CRT settings, Achievements) and the notices over the game, achievement notices included. **Auto** (the default) follows the display's own scaling and grows on a big screen: 1.5x from 1620 lines and 2x at 4K, to read from across the room. 100% to 300% set it by hand, as a share of the display's scaling.
+
+**Color Vision Deficiency**
+: Off by default. Recolours the game so colours that look alike with a color vision deficiency look apart: **Protanopia** (less sensitive to red), **Deuteranopia** (less sensitive to green) or **Tritanopia** (less sensitive to blue), with a **Strength** of 25, 50, 75 or 100% (100 by default; lower stays closer to the game's own colours). It is daltonization, not a simulation: each colour is worked out as the player would see it, and the difference they would miss is moved into colours they do see (for red and green, mostly towards blue). Greys, black and white stay as they are.
+: The game's palette is recoloured where the port turns it into screen colours, so it works the same with both renderers and with every other option: widescreen, the upscalers and the CRT shader, High Refresh Interpolation, Smooth Fades, Smooth Water, Smooth Animation, Weather - Stage 4, co-op, Rewind and screenshots. Save state and save slot pictures keep the colours they were taken in. Texture packs are not recoloured. The menu, the touch controls and the rain drops of Weather - Stage 4 (drawn by the port, not the game) keep their colours.
+
 ## Enhancements
 
 ### Gameplay
@@ -89,10 +110,22 @@ On a controller, the View button opens and closes the menu when you let go of it
 **Easy Bounce Attack**
 : Every jump becomes the bounce attack without pressing Down: the port taps Down for one frame after take-off, as a player would. Holding the jump button still decides the height. Off by default; `--easy-bounce` turns it on for one run.
 
+**Rewind** (hold R, or a controller's Left Trigger)
+: On by default. While the key or trigger is held, the game steps back in time, one frame at a time at first, then faster; let go and you play on from the moment shown. What came after that moment is forgotten, so you can rewind again from there. The sound fades out while rewinding and comes back with the game as it was at that moment, MD+ music included. Off in Boss Rush, in a Hardcore game and in a Time Attack run (as Save and Load are), and in the Vanilla setting. Changing a setting that rebuilds the game (widescreen, Smooth Swinging, a cheat, loading a state, or Player 2 joining or leaving) starts the record afresh, so Rewind can't go back past it. With Save Slots on, rewinding saves nothing; rewind back into an earlier stage and the slot is saved again when you reach the next stage once more, with what you have then. Controls... > Shortcuts changes the key and button. On Android the touch controls have a Rewind button (<<) to hold, in the corner chosen under Controls... > Touch.
+
+**Rewind Length**
+: How far back Rewind can go: 30, 60 (the default) or 120 seconds. The game is kept in memory as it was once a second, with every button press in between: about 4 MB for 60 seconds.
+
 ### Audio
 
 **MD+ Soundtrack**
 : Plays an MD+ soundtrack pack instead of the game's music; available when a pack is installed, and on by default when one is. Switching it restarts the game. See [MD+ soundtrack packs](mdplus.md). On Android, **Import MD+ Pack...** is here too.
+
+**Extra Sound Channels**
+: Every sound effect plays in full, and the music keeps all its notes. In the original the effects share one FM channel and one square-wave channel with the music, so a new effect cuts off the one playing or, if it ranks lower, is never heard, and either way the music loses a part while it plays. With this on, each effect has sound chips of its own. An effect that plays again before it has finished starts over, as in the original. Off: as in the original.
+
+**Surround**
+: **Auto** plays in 5.1 or 7.1 when the sound device is set up for it, and in stereo otherwise, following the device when it changes. The music plays from the front speakers as in stereo, with a quieter, slightly delayed copy in the surround speakers and a little of its bass in the subwoofer. The effects play mostly from the centre speaker, and stage 4's thunder from every speaker and the subwoofer. **Off** plays in stereo. **LFE Low-Pass** sets the highest sounds the subwoofer channel gets: 80 Hz (the default) or 120 Hz. The last line shows what is playing. `--surround 6` (5.1), `--surround 8` (7.1) and `--no-surround` for one run.
 
 **Clear FM**
 : The FM chip without the "ladder effect": the first consoles' YM2612 distorts quiet sounds a little, which adds a buzzy hiss to soft notes, fades and bass. With this on it sounds as the YM3438 in later consoles does. Off: as the first consoles.
@@ -140,7 +173,7 @@ The sound enhancements change only what you hear; the game runs the same with th
 **Smooth Animation**
 : On by default. Many animations the game draws in a few steps move smoothly instead. Drawing only: the game is unchanged. Drawn by the GPU renderer (greyed out without it); without a texture pack (and with no upscaler or CRT shader) the picture is drawn 4 times as tall while one of these shows (2 times on older and lower-end Android devices). `--smooth-animation` turns it on for one run. By stage:
   - Stage 2: the giant apple rolls as one picture, turning smoothly.
-  - Stage 5: the boss, the old oak tree, rolls smoothly.
+  - Stage 5: the boss, the old oak tree, leans back onto its rings and gets up again smoothly and rolls smoothly, and the acorns it drops tumble smoothly in 3D.
   - Stage 6: the jack-in-the-boxes sway on their springs, the pinwheels spin, the bells swing, the white flowers bob, the flower buds open and close and the window shutters swing open.
   - Stage 7: the pinwheels spin, the white flowers bob, the flower buds open and close and the window shutters swing open.
   - Stage 8: the pinwheels spin, the bells swing (upside down too), the flower buds open and close and the window shutters swing open.
@@ -159,7 +192,7 @@ The sound enhancements change only what you hear; the game runs the same with th
 **Scanlines**
 : Off, 25%, 50%, 75% or 100%: dark lines between the game's lines, without the CRT shader's other effects (100% makes them black). Used only while the CRT shader is off. `--scanlines N` sets it for one run and turns the CRT shader off.
 
-**CRT Shader** (F12)
+**CRT Shader**
 : Draws the picture like a CRT television: scanlines, a phosphor mask and a soft glow, blended in linear light. Written for this port after Timothy Lottes' public-domain CRT shader. Off by default; `--crt` turns it on for one run.
 
 **CRT Shader Settings...**
@@ -219,7 +252,7 @@ The sound enhancements change only what you hear; the game runs the same with th
 
 ## Saved settings
 
-Widescreen, Fullscreen, Easy Bounce Attack, the graphics enhancements, V-Sync, Frame Rate, High Refresh Interpolation, MD+ Soundtrack, Clear FM, Clean PSG, Model 1 Low-Pass, the volume, the controls (a `key_` or `pad_` line for each one that isn't the default, and the `touch_` lines), Show FPS, Show Coordinates, the Upscaler (and cleanEdge's Line Width), Scanlines, the CRT shader and its settings, Texture Packs (on or off, and the pack chosen), Quick Settings (and Custom's choices), and the cheats are remembered between runs, one `key = value` line each in `settings.ini`. Delete the file to go back to the defaults.
+Widescreen, Fullscreen, Easy Bounce Attack, the graphics enhancements, V-Sync, Frame Rate, High Refresh Interpolation, MD+ Soundtrack, Extra Sound Channels, Surround, Clear FM, Clean PSG, Model 1 Low-Pass, the volume, the controls (a `key_` or `pad_` line for each one that isn't the default, and the `touch_` lines), Show FPS, Color Vision Deficiency (and its strength), Show Coordinates, the Upscaler (and cleanEdge's Line Width), Scanlines, the CRT shader and its settings, Texture Packs (on or off, and the pack chosen), Quick Settings (and Custom's choices), and the cheats are remembered between runs, one `key = value` line each in `settings.ini`. Delete the file to go back to the defaults.
 
 | Platform | Settings file |
 |----------|---------------|
@@ -244,10 +277,11 @@ These apply to one run only and don't change the saved settings.
 | `--interpolate`, `--no-interpolate` | High Refresh Interpolation on or off |
 | `--frame-rate N` | Frame Rate 60, 120 or 240 |
 | `--mdplus`, `--no-mdplus` | MD+ soundtrack on or off |
-| `--clear-fm`, `--no-clear-fm`, `--clean-psg`, `--no-clean-psg`, `--model1-low-pass` | That sound enhancement on or off |
+| `--extra-sound-channels`, `--no-extra-sound-channels`, `--clear-fm`, `--no-clear-fm`, `--clean-psg`, `--no-clean-psg`, `--model1-low-pass` | That sound enhancement on or off |
 | `--master-volume N`, `--music-volume N`, `--effects-volume N` | That volume at N% |
 | `--cheat NAME` | A cheat: invincibility, infinite-power, infinite-tries, infinite-items, infinite-continues, full-power, walk-faster, moon-jump, midair-jump (repeat for more) |
 | `--crt` | CRT shader on |
+| `--color-vision MODE`, `--color-vision-strength N` | Color Vision Deficiency: off, protanopia, deuteranopia or tritanopia, at N% |
 | `--art-pack DIR`, `--no-art-pack` | Draw with the texture pack in DIR, or with none |
 | `--scanlines N` | Scanlines at N% |
 | `--hqx N` | Upscaler: 2-4 for HQ2x-HQ4x, 5 for cleanEdge |

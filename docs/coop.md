@@ -34,7 +34,7 @@ These are the defaults: Game > Controls... in the menu changes them ([Settings](
 - **Power and tries** are each player's own, shown as P1 (red) and P2 (blue) at the bottom of the screen. Items and the score are shared.
 - **Losing a try** (power running out or a fall into a pit) costs that player a try. A few seconds later they float back in from off screen in a bubble, which the other player pops by touching it. The bubble passes through walls and nothing can hurt it; out of it, the player starts with the difficulty's power and flashes for a moment.
 - **The bubble button** puts a player into a bubble whenever they like, handy when stuck behind a wall or left behind.
-- **Out of tries:** "Player 1, hold Start to continue" (top left) or "Player 2, hold Start to continue" (top right). Holding Start for 2 seconds continues, with the difficulty's starting tries, back in a bubble. Continues are unlimited in co-op.
+- **Out of tries:** "Player 1, press Start to continue" (top left) or "Player 2, press Start to continue" (top right). A press of Start continues, with the difficulty's starting tries, back in a bubble. Continues are unlimited in co-op.
 - **Both players down at once** restarts the level if either has tries left; otherwise the difficulty's usual continue and game over rules apply.
 - **Either player** can finish a stage or collect a boss's gem.
 - **Bosses** can hurt and be hit by both players. The ones that chase the player pick one of the two at random every few seconds.

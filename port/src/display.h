@@ -106,6 +106,8 @@ public:
 
     // Reads back the window's current picture as RGB rows, top first (for testing).
     bool read_window(std::vector<uint8_t>& rgb, int& width, int& height);
+    // The same as RGBA, bottom row first, as read (a screenshot turns it on its own thread).
+    void read_window_rgba(std::vector<uint8_t>& rgba, int& width, int& height);
     // The same for the game's picture alone (the last frame's letterboxed area), drawn but
     // not yet overlaid by the menu: save state thumbnails.
     bool read_picture(std::vector<uint8_t>& rgb, int& width, int& height);
@@ -114,6 +116,8 @@ public:
     // 0-1 of it (left, top, width, height).
     void draw_over(unsigned texture, int texture_width, int texture_height, float left, float top, float width, float height);
     unsigned rgb_texture(const uint8_t* rgb, int width, int height, unsigned reuse = 0);
+    // RGBA pixels, nearest filtering (pixel art drawn larger stays sharp).
+    unsigned rgba_texture(const uint8_t* rgba, int width, int height);
     void free_texture(unsigned texture);
 
 private:

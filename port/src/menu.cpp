@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "achievements.h"
 #include "bindings.h"
 #include "controls_menu.h"
 #include "stages.h"
@@ -165,6 +166,34 @@ bool crt_settings_window(CrtSettings& c)
 
 }  // namespace
 
+// The menu's size (Video > Menu Size): the style unscaled, and the scale it was last given.
+// Auto is the display's own scale, or more for a big window: from 1080 lines up the menu
+// grows in half steps (2x at 4K), so it reads from a couch. A percent is of the display's
+// scale.
+static ImGuiStyle g_base_style;
+static float g_scale = 0;
+
+static void apply_scale(int menu_size)
+{
+    float scale = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(g_menu_window));
+    if (!(scale > 0))
+        scale = 1.0f;
+    if (menu_size > 0)
+        scale *= menu_size / 100.0f;
+    else {
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(g_menu_window, &w, &h);
+        scale = std::max(scale, std::max(1.0f, std::floor(h / 1080.0f * 2) / 2));
+    }
+    if (scale == g_scale)
+        return;
+    g_scale = scale;
+    ImGuiStyle& style = ImGui::GetStyle();
+    style = g_base_style;
+    style.ScaleAllSizes(scale);
+    style.FontScaleDpi = scale;
+}
+
 void menu_init(SDL_Window* window, SDL_GLContext gl_context)
 {
     g_menu_window = window;
@@ -175,11 +204,9 @@ void menu_init(SDL_Window* window, SDL_GLContext gl_context)
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
 
     ImGui::StyleColorsDark();
-    ImGuiStyle& style = ImGui::GetStyle();
-    const float scale = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(window));
-    style.FontSizeBase = 18.0f;
-    style.ScaleAllSizes(scale > 0 ? scale : 1.0f);
-    style.FontScaleDpi = scale > 0 ? scale : 1.0f;
+    ImGui::GetStyle().FontSizeBase = 18.0f;
+    g_base_style = ImGui::GetStyle();
+    apply_scale(0);
 
     ImGui_ImplSDL3_InitForOpenGL(window, gl_context);
 #ifdef __ANDROID__
@@ -217,6 +244,10 @@ bool menu_event(const SDL_Event& event)
             controls_window_close();
             return true;
         }
+        if (event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST && achievements::window_focused()) {
+            achievements::close_window();
+            return true;
+        }
         if (event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST
             && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
             menu_toggle();
@@ -225,6 +256,13 @@ bool menu_event(const SDL_Event& event)
         return false;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
+        // Back (a TV remote's comes as Escape), Esc: the Achievements list closes first, as B
+        // does above. Before, Back closed the whole menu and left the list open under it.
+        if (event.type == SDL_EVENT_KEY_DOWN && achievements::window_focused()
+            && (event.key.key == SDLK_ESCAPE || event.key.key == SDLK_AC_BACK)) {
+            achievements::close_window();
+            return true;
+        }
         // The port's own hotkeys always reach it: once a menu has been opened and closed, the
         // bar keeps the keyboard, and F1 couldn't close the menu until a click elsewhere.
 #ifdef __ANDROID__
@@ -232,11 +270,12 @@ bool menu_event(const SDL_Event& event)
             return false;
 #endif
         if (event.key.key == SDLK_F1 || event.key.key == SDLK_AC_BACK || event.key.key == SDLK_F2 || event.key.key == SDLK_F3
-            || event.key.key == SDLK_F4 || event.key.key == SDLK_F11 || event.key.key == SDLK_F12
+            || event.key.key == SDLK_F4 || event.key.key == SDLK_F11
             || (event.key.key == SDLK_RETURN && (event.key.mod & SDL_KMOD_ALT)))
             return false;
-        if (!io.WantTextInput && event.key.scancode == (SDL_Scancode)bindings::g_bindings.at(bindings::Keyboard, 0, bindings::Menu)
-            && event.key.scancode != SDL_SCANCODE_UNKNOWN)
+        if (!io.WantTextInput && event.key.scancode != SDL_SCANCODE_UNKNOWN
+            && (event.key.scancode == (SDL_Scancode)bindings::g_bindings.at(bindings::Keyboard, 0, bindings::Menu)
+                || event.key.scancode == (SDL_Scancode)bindings::g_bindings.at(bindings::Keyboard, 0, bindings::Screenshot)))
             return false;
         return io.WantCaptureKeyboard;
     case SDL_EVENT_TEXT_INPUT:
@@ -270,6 +309,7 @@ bool menu_wants_keyboard() { return g_open && (ImGui::GetIO().WantCaptureKeyboar
 
 MenuChoice menu_frame(const MenuState& state)
 {
+    apply_scale(state.menu_size ? *state.menu_size : 0);
     controls_menu_new_frame();
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
@@ -285,6 +325,7 @@ MenuChoice menu_frame(const MenuState& state)
         const ImGuiContext& g = *ImGui::GetCurrentContext();
         const bool refocus = g_focus_bar
             || ((g.NavInputSource == ImGuiInputSource_Gamepad || g_remote_nav) && g.NavWindow != bar && !g_crt_window && !controls_window_open()
+                && !achievements::window_open()
                 && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId));
         if (g_focus_bar)
             g_last_menu = 0;
@@ -303,9 +344,29 @@ MenuChoice menu_frame(const MenuState& state)
             index++;
             return open;
         };
+#ifdef __ANDROID__
+        // A phone's rounded corners cut into the bar's left end, where "Game" was hard to tap:
+        // the menus start two characters in (past the safe area's left edge too). Only with a
+        // touch screen (a TV has square corners).
+        {
+            int touches = 0;
+            SDL_free(SDL_GetTouchDevices(&touches));
+            if (touches > 0) {
+                float left = ImGui::GetFontSize() * 2.0f;
+                SDL_Rect safe;
+                if (SDL_GetWindowSafeArea(g_menu_window, &safe) && safe.w > 0)
+                    left += (float)safe.x;
+                ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), left));
+            }
+        }
+#endif
         if (begin_menu("Game")) {
             if (ImGui::MenuItem("Reset", "Ctrl+R"))
                 choice.action = MenuAction::Reset;
+            if (ImGui::MenuItem("Time Attack"))
+                choice.action = MenuAction::TimeAttack;
+            ImGui::SetItemTooltip("Time Attack's menu: a stage, a round or the whole game against the clock.\n"
+                                  "The game being played stops. (Also on the New Game screen, with Save Slots on.)");
             ImGui::Separator();
             const bool states = !state.states_blocked;
             const std::string save_key = bindings::key_label(bindings::g_bindings.at(bindings::Keyboard, 0, bindings::SaveState));
@@ -377,7 +438,8 @@ MenuChoice menu_frame(const MenuState& state)
             static const char* const kKeys[] = {"F2", "F3", "F4"};
             static const char* const kTips[] = {
                 "Widescreen and every graphics enhancement at its default.",
-                "The original game: 4:3, with every graphics enhancement off.",
+                "The original game: 4:3, with every enhancement off (Easy Bounce Attack too),\n"
+                "and Model 1 Low-Pass on for the original console's sound.",
                 "Your own choices, as they were before you last picked Enhanced or Vanilla.\n"
                 "Changing any of these settings yourself switches to Custom."};
             for (int i = 0; i < 3; i++) {
@@ -433,6 +495,59 @@ MenuChoice menu_frame(const MenuState& state)
                 *state.show_fps = !*state.show_fps;
                 choice.save_settings = true;
             }
+            if (ImGui::BeginMenu("Menu Size")) {
+                for (int size : {0, 100, 150, 200, 250, 300}) {
+                    char label[16];
+                    if (size)
+                        std::snprintf(label, sizeof(label), "%d%%", size);
+                    else
+                        std::snprintf(label, sizeof(label), "Auto");
+                    if (ImGui::MenuItem(label, nullptr, *state.menu_size == size)) {
+                        *state.menu_size = size;
+                        choice.save_settings = true;
+                    }
+                }
+                ImGui::EndMenu();
+            }
+            ImGui::SetItemTooltip("The size of this menu, its windows and the notices over the game (achievements too).\n"
+                                  "Auto: the display's own scale, and bigger on a big screen: 1.5x from 1620 lines,\n"
+                                  "2x at 4K, for reading from across the room.");
+            ImGui::Separator();
+            if (state.color_vision && ImGui::BeginMenu("Color Vision Deficiency")) {
+                static const char* const kModes[] = {"Off", "Protanopia (red)", "Deuteranopia (green)", "Tritanopia (blue)"};
+                static const char* const kTips[] = {
+                    "The game's own colours.",
+                    "For protanopia (less sensitive to red): reds and greens that look alike\n"
+                    "are moved apart, mostly towards blue.",
+                    "For deuteranopia (less sensitive to green): reds and greens that look alike\n"
+                    "are moved apart, mostly towards blue.",
+                    "For tritanopia (less sensitive to blue): blues and greens, and yellows and pinks,\n"
+                    "that look alike are moved apart, towards red and green."};
+                for (int i = 0; i < 4; i++) {
+                    if (ImGui::MenuItem(kModes[i], nullptr, *state.color_vision == i) && *state.color_vision != i) {
+                        *state.color_vision = i;
+                        choice.save_settings = true;
+                    }
+                    ImGui::SetItemTooltip("%s", kTips[i]);
+                }
+                ImGui::Separator();
+                if (ImGui::BeginMenu("Strength", *state.color_vision != 0)) {
+                    for (int percent : {25, 50, 75, 100}) {
+                        char label[8];
+                        std::snprintf(label, sizeof(label), "%d%%", percent);
+                        if (ImGui::MenuItem(label, nullptr, *state.color_vision_strength == percent)
+                            && *state.color_vision_strength != percent) {
+                            *state.color_vision_strength = percent;
+                            choice.save_settings = true;
+                        }
+                    }
+                    ImGui::EndMenu();
+                }
+                ImGui::SetItemTooltip("How far the colours are moved. Lower keeps closer to the game's own colours.");
+                ImGui::EndMenu();
+            }
+            ImGui::SetItemTooltip("Recolours the game for a color vision deficiency, so colours that look alike\n"
+                                  "look apart. Texture packs are not recoloured.");
             ImGui::EndMenu();
         }
         if (begin_menu("Enhancements")) {
@@ -440,6 +555,27 @@ MenuChoice menu_frame(const MenuState& state)
                 if (ImGui::MenuItem("Easy Bounce Attack", nullptr, state.easy_bounce))
                     choice.action = MenuAction::ToggleEasyBounce;
                 ImGui::SetItemTooltip("Every jump turns into the bounce attack, without pressing Down.");
+                ImGui::Separator();
+                if (ImGui::MenuItem("Rewind", nullptr, *state.rewind)) {
+                    *state.rewind = !*state.rewind;
+                    choice.save_settings = true;
+                }
+                ImGui::SetItemTooltip("Hold %s to go back in time, then let go to play on from there.\n"
+                                      "Off in Boss Rush and Hardcore. Change the key or button in Controls > Shortcuts.",
+                                      state.rewind_keys ? state.rewind_keys : "Rewind");
+                if (ImGui::BeginMenu("Rewind Length", *state.rewind)) {
+                    for (int seconds : {30, 60, 120}) {
+                        char label[32];
+                        std::snprintf(label, sizeof(label), "%d seconds", seconds);
+                        if (ImGui::MenuItem(label, nullptr, *state.rewind_seconds == seconds) && *state.rewind_seconds != seconds) {
+                            *state.rewind_seconds = seconds;
+                            choice.save_settings = true;
+                        }
+                    }
+                    ImGui::EndMenu();
+                }
+                ImGui::SetItemTooltip("How far back Rewind can go. Longer keeps more in memory\n"
+                                      "(about 4 MB for 60 seconds).");
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("Audio")) {
@@ -459,6 +595,38 @@ MenuChoice menu_frame(const MenuState& state)
                                           "beside rom/ to play its soundtrack instead of the game's music.");
 #endif
                 ImGui::Separator();
+                if (ImGui::MenuItem("Extra Sound Channels", nullptr, *state.extra_channels)) {
+                    *state.extra_channels = !*state.extra_channels;
+                    choice.save_settings = true;
+                }
+                ImGui::SetItemTooltip("Every sound effect plays in full, and the music keeps all its notes. Off: as\n"
+                                      "on the console, where the effects share one or two of the music's channels,\n"
+                                      "so they cut each other off, and quieter ones are dropped.");
+                if (ImGui::BeginMenu("Surround")) {
+                    if (ImGui::MenuItem("Auto", nullptr, *state.surround) && !*state.surround) {
+                        *state.surround = true;
+                        choice.save_settings = true;
+                    }
+                    ImGui::SetItemTooltip("5.1 or 7.1 when the sound device has the speakers, stereo otherwise.");
+                    if (ImGui::MenuItem("Off", nullptr, !*state.surround) && *state.surround) {
+                        *state.surround = false;
+                        choice.save_settings = true;
+                    }
+                    ImGui::SetItemTooltip("Stereo, as on the console.");
+                    ImGui::Separator();
+                    for (const int hz : {80, 120}) {
+                        char label[32];
+                        std::snprintf(label, sizeof(label), "LFE Low-Pass: %d Hz", hz);
+                        if (ImGui::MenuItem(label, nullptr, *state.surround_lfe == hz) && *state.surround_lfe != hz) {
+                            *state.surround_lfe = hz;
+                            choice.save_settings = true;
+                        }
+                        ImGui::SetItemTooltip("The highest sounds the LFE channel (the subwoofer) is given.");
+                    }
+                    ImGui::Separator();
+                    ImGui::TextDisabled("Playing: %s", state.surround_channels == 8 ? "7.1" : state.surround_channels == 6 ? "5.1" : "stereo");
+                    ImGui::EndMenu();
+                }
                 if (ImGui::MenuItem("Clear FM", nullptr, *state.clear_fm)) {
                     *state.clear_fm = !*state.clear_fm;
                     choice.save_settings = true;
@@ -624,7 +792,7 @@ MenuChoice menu_frame(const MenuState& state)
                 }
                 ImGui::SetItemTooltip(state.crt->enabled ? "Turn the CRT shader off to use simple scanlines."
                                                          : "Dark lines between the game's lines, without the CRT shader's other effects.");
-                if (ImGui::MenuItem("CRT Shader", "F12", state.crt->enabled)) {
+                if (ImGui::MenuItem("CRT Shader", nullptr, state.crt->enabled)) {
                     state.crt->enabled = !state.crt->enabled;
                     choice.save_settings = true;
                 }
@@ -691,6 +859,8 @@ MenuChoice menu_frame(const MenuState& state)
                 c.moon_jump = false;
             ImGui::EndMenu();
         }
+        if (ImGui::MenuItem("Achievements"))
+            achievements::open_window();
         // Debug stays the last menu.
         if (begin_menu("Debug")) {
             if (ImGui::BeginMenu("Go to stage")) {
@@ -779,6 +949,8 @@ MenuChoice menu_frame(const MenuState& state)
         choice.save_settings = true;
     if (g_open)
         choice.save_settings |= controls_window();
+    if (g_open)
+        achievements::draw_window();
     // Top right, below the menu bar when it is open: the status line (menu_status), then the
     // frame rate and the coordinates below it.
     float status_bottom = 0.0f;
@@ -891,6 +1063,7 @@ MenuChoice menu_frame(const MenuState& state)
     }
     draw_hint();
     draw_notices();
+    achievements::draw_notice();
     if (!g_open || controls_touch_preview())
         touch_draw();
     ImGui::Render();

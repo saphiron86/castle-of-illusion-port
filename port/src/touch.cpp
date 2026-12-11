@@ -3,7 +3,8 @@
 // Sized from the screen's height so they sit under the thumbs on any phone: the D-pad at the
 // bottom left, A, B and C rising to the right like the Genesis pad's row, Start at the bottom
 // in the middle and the menu button in the top right corner. During the game's story scenes
-// a fast forward button (>>) shows under A, B and C, shaped like Start. A finger that lands on the D-pad
+// a fast forward button (>>) shows under A, B and C, shaped like Start; Rewind's (<<), the same
+// shape, sits under the menu button, out of the thumbs' way in play. A finger that lands on the D-pad
 // steers it wherever it slides; any other finger presses whichever button it is over, so a
 // thumb can roll from one button to the next. They show on Android while no controller is in
 // use: a controller's buttons hide them, a touch brings them back.
@@ -31,6 +32,7 @@ std::vector<Finger> g_fingers;
 bool g_menu_tapped = false;
 TouchLook g_look;
 bool g_fast_forward_shown = false;
+bool g_rewind_shown = false;
 #ifdef __ANDROID__
 bool g_shown = true;
 #else
@@ -45,6 +47,7 @@ struct Layout {
     ImVec2 start, start_half;                       // centre and half size
     ImVec2 forward, forward_half;                   // fast forward: centre and half size
     ImVec2 menu; float menu_radius;
+    ImVec2 rewind, rewind_half;                     // Rewind: centre and half size
 };
 
 Layout layout()
@@ -78,6 +81,29 @@ Layout layout()
     }
     l.menu = ImVec2(right - 7 * u, top + 7 * u);
     l.menu_radius = 4.5f * u;
+    // Rewind: Start's size, in the corner chosen (TouchLook::rewind_corner). At the bottom it
+    // moves in and up with the buttons; at the top it keeps inside the safe area, as the menu
+    // button does.
+    l.rewind_half = l.start_half;
+    const float half = l.rewind_half.x;
+    switch (g_look.rewind_corner) {
+    case 1:                                         // bottom left, under the D-pad's corner
+        l.rewind = ImVec2(in + 2.5f * u + half, h - up - 5 * u);
+        break;
+    case 2: {                                       // top left, level with the menu button
+        float left = 0;
+        if (g_window && SDL_GetWindowSafeArea(g_window, &safe) && safe.w > 0)
+            left = (float)safe.x;
+        l.rewind = ImVec2(left + 2.5f * u + half, top + 7 * u);
+        break;
+    }
+    case 3:                                         // top right, under the menu button (touch areas apart)
+        l.rewind = ImVec2(l.menu.x + l.menu_radius - half, top + 23 * u);
+        break;
+    default:                                        // bottom right, under C (fast forward's place in story scenes)
+        l.rewind = ImVec2(w - in - 2.5f * u - half, h - up - 7 * u);
+        break;
+    }
     return l;
 }
 
@@ -118,6 +144,12 @@ bool finger_on_forward(const Layout& l, const Finger& f)
 {
     return !f.dpad && std::fabs(f.x - l.forward.x) < l.forward_half.x + 2 * l.u
            && std::fabs(f.y - l.forward.y) < l.forward_half.y + 3 * l.u;
+}
+
+bool finger_on_rewind(const Layout& l, const Finger& f)
+{
+    return !f.dpad && std::fabs(f.x - l.rewind.x) < l.rewind_half.x + 2 * l.u
+           && std::fabs(f.y - l.rewind.y) < l.rewind_half.y + 3 * l.u;
 }
 
 }  // namespace
@@ -196,6 +228,17 @@ uint8_t touch_buttons()
     return b;
 }
 
+float touch_top_right_left()
+{
+    if (!touch_shown())
+        return ImGui::GetIO().DisplaySize.x;
+    const Layout l = layout();
+    float left = l.menu.x - l.menu_radius - 2 * l.u;
+    if (g_rewind_shown && l.rewind.y - l.rewind_half.y < l.menu.y + 2 * l.menu_radius)
+        left = std::min(left, l.rewind.x - l.rewind_half.x - 2 * l.u);
+    return left;
+}
+
 bool touch_menu_tapped()
 {
     const bool tapped = g_menu_tapped;
@@ -220,6 +263,28 @@ bool touch_fast_forward()
     const Layout l = layout();
     for (const Finger& f : g_fingers)
         if (finger_on_forward(l, f))
+            return true;
+    return false;
+}
+
+void touch_show_rewind(bool shown)
+{
+    g_rewind_shown = shown;
+}
+
+// Bottom right, the Rewind button gives way to fast forward in the story scenes.
+bool rewind_visible()
+{
+    return g_rewind_shown && !(g_look.rewind_corner == 0 && g_fast_forward_shown);
+}
+
+bool touch_rewind()
+{
+    if (!g_shown || !rewind_visible())
+        return false;
+    const Layout l = layout();
+    for (const Finger& f : g_fingers)
+        if (finger_on_rewind(l, f))
             return true;
     return false;
 }
@@ -282,6 +347,21 @@ void touch_draw()
             const float left = l.forward.x - width + i * width;
             draw->AddTriangleFilled(ImVec2(left, l.forward.y - half), ImVec2(left + width, l.forward.y),
                                     ImVec2(left, l.forward.y + half), text);
+        }
+    }
+
+    // Rewind: the same shape with a << (fast forward's arrows turned round).
+    if (rewind_visible()) {
+        const bool rewind_held = touch_rewind();
+        const ImVec2 r0(l.rewind.x - l.rewind_half.x, l.rewind.y - l.rewind_half.y);
+        const ImVec2 r1(l.rewind.x + l.rewind_half.x, l.rewind.y + l.rewind_half.y);
+        draw->AddRectFilled(r0, r1, rewind_held ? pressed : fill, l.rewind_half.y);
+        draw->AddRect(r0, r1, line, l.rewind_half.y, 0, thick);
+        const float half = 1.6f * l.u, width = 2.4f * l.u;
+        for (int i = 0; i < 2; i++) {
+            const float right = l.rewind.x + width - i * width;
+            draw->AddTriangleFilled(ImVec2(right, l.rewind.y - half), ImVec2(right - width, l.rewind.y),
+                                    ImVec2(right, l.rewind.y + half), text);
         }
     }
 

@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+class Surround;
+
 class MdPlus {
 public:
     ~MdPlus() { stop(); }
@@ -39,7 +41,8 @@ public:
 
     // Keeps the music stream supplied; call every frame. The stream takes 44.1 kHz 16-bit
     // stereo, as the tracks are.
-    void feed(SDL_AudioStream* stream);
+    // Optional: `surround` mixes the stream's surround channels (it then takes those).
+    void feed(SDL_AudioStream* stream, Surround* surround = nullptr);
 
     // Optional: told of each command (testing).
     std::function<void(uint16_t command)> on_command;

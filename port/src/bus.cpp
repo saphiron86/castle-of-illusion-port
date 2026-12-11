@@ -85,7 +85,9 @@ void Bus::write8(uint32_t address, uint8_t value)
         return;
     }
     if (address >= 0xA00000 && address < 0xA10000) {
-        if ((address & 0xFFFF) < 0x4000)
+        if (address == 0xA01C0A && sfx_request_count < (int)sizeof(sfx_requests))
+            sfx_requests[sfx_request_count++] = value;  // (for rumble.cpp)
+        if ((address & 0xFFFF) < 0x4000 && !(sound && sound->mailbox_write(address & 0x1FFF, value)))
             z80_ram[address & 0x1FFF] = value;
         return;                                     // YM2612 writes from the 68000 are ignored for now
     }

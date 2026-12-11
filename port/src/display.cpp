@@ -1478,6 +1478,17 @@ unsigned Display::rgb_texture(const uint8_t* rgb, int width, int height, unsigne
     return t;
 }
 
+unsigned Display::rgba_texture(const uint8_t* rgba, int width, int height)
+{
+    GLuint t = new_texture(GL_NEAREST);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return t;
+}
+
 void Display::free_texture(unsigned t)
 {
     if (t) {
@@ -1500,6 +1511,14 @@ void Display::draw_over(unsigned t, int texture_width, int texture_height, float
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glBlitFramebuffer(0, 0, texture_width, texture_height, x0, y1, x1, y0, GL_COLOR_BUFFER_BIT, GL_LINEAR);   // (its top row first)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void Display::read_window_rgba(std::vector<uint8_t>& rgba, int& width, int& height)
+{
+    SDL_GetWindowSizeInPixels(window, &width, &height);
+    rgba.resize((size_t)width * height * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
 }
 
 bool Display::read_window(std::vector<uint8_t>& rgb, int& width, int& height)

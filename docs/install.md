@@ -44,7 +44,7 @@ Android 7.0 or later, on a 64-bit phone with OpenGL ES 3.0.
 
 1. Download `coi-port-android.apk` on the phone and open it. Android asks you to allow installs from your browser or file manager first.
 2. On first start the app asks for the ROM: pick your dump with the file picker. It is copied into the app's storage, so it is asked for only once.
-3. Play with the on-screen controls or a USB or Bluetooth controller (a controller hides the touch controls until the screen is touched again). Tap the menu button, or press Back, for the menu. During the story scenes a fast forward button (>>) shows under A, B and C: hold it to run the scene at four times its speed (Y on a controller does the same).
+3. Play with the on-screen controls or a USB or Bluetooth controller (a controller hides the touch controls until the screen is touched again). Tap the menu button, or press Back, for the menu. During the story scenes a fast forward button (>>) shows under A, B and C: hold it to run the scene at four times its speed (Y on a controller does the same). With Rewind on (Enhancements > Gameplay), hold the << button in the bottom right corner to go back in time (it gives way to >> in the story scenes; Controls... > Touch moves it to another corner).
 
 Updates install over the previous version and keep your ROM, settings and MD+ pack.
 
@@ -62,6 +62,7 @@ A phone's GPU can't do everything a PC's can, so the Android menu offers HQ2x bu
 | Fast forward (story scenes) | Backspace (hold) | Y (hold) |
 | Port menu | F1     | Back (View)              |
 | Save / load state (Game menu) | F5 / F7 | View + LB / View + RB |
+| Screenshot | F12 | Share |
 
 ### Android TV remote
 

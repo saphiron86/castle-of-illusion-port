@@ -77,7 +77,7 @@ private:
     void request_leave(const char* notice);
     void left();                        // Player 2 is out: their device stays theirs
     std::string leave_notice;
-    Uint64 p1_start_since = 0, p2_continue_since = 0;   // Start held while out of tries
+    bool p1_start_down = false, p2_continue_down = false;   // Start down last frame (out of tries: a press continues)
     Uint64 start_down_since = 0;        // Player 2 holding Start (0: not held)
     Uint64 quit_shown_until = 0;        // the hold-to-quit message, fading after a release
     Uint64 keys_hint_until = 0;         // "press Enter to join" (stage_1_started)
@@ -101,8 +101,9 @@ public:
         int view_top = 0;                           // of those, the rows above the view (the rest below)
     };
     // Once per game frame, after it has run. `active`: co-op level play with the setting on.
-    // It zooms out (below 1) when the frame has extra width.
-    void step(const uint8_t* ram, bool active, const Frame& frame);
+    // It zooms out (below 1) when the frame has extra width. `usual`: show the usual view at
+    // once, not eased (stage 8's flip, which turns the whole screen about its middle).
+    void step(const uint8_t* ram, bool active, const Frame& frame, bool usual = false);
     // The view for a picture drawn `back` game frames before the latest (0-1, High Refresh
     // Interpolation); off while not enlarged and the frame is the usual one.
     ZoomView view(double back) const;

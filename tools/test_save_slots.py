@@ -244,7 +244,7 @@ def case_boss_rush(d):
 
 
 def case_no_save(d):
-    states, ram, out = run(d, 2100, press("start", *TITLE), press("up", 460), press("c", 520), press("start", 640, 800))
+    states, ram, out = run(d, 2100, press("start", *TITLE), press("up", 460, 490), press("c", 560), press("start", 680, 840))
     check(seen(states, 0x28) and seen(states, 0x0E) and not os.listdir(d) and ram["game"] == 0, f"{states}")
 
 
@@ -253,7 +253,7 @@ def case_back(d):
     states, ram, _ = run(d, 1400, press("start", *TITLE), press("b", 500), press("start", 900))
     check(seen(states, 0x12, 500) and seen(states, 0x0A, 900) and seen(states, 0x28) is None, f"{states}")
     # B from the new game's slots, then NO SAVE.
-    states, _, _ = run(d, 1200, press("start", *TITLE), press("c", 500), press("b", 560), press("up", 620), press("c", 720),
+    states, _, _ = run(d, 1200, press("start", *TITLE), press("c", 500), press("b", 560), press("up", 620, 650), press("c", 720),
                        press("start", 840))
     check(seen(states, 0x28), f"{states}")
 
@@ -369,6 +369,31 @@ def case_save_state(d):
     s = raw(other, 1)
     _, ram, out = run(other, 700, ["--load-state", state], ["--poke", "1900:FFF412.b=1"])
     check(raw(other, 1) == s and ram["game"] == 0, "another game's doesn't")
+
+
+# Rewind (rewind.h): back from stage 2 into stage 1 and on again. Reaching stage 2 again saves it
+# again (what the player has then); the frames run again while rewinding save nothing, even
+# across stage 1's start.
+def case_rewind_to_earlier_stage(d):
+    _, _, out = make(d, VALUES, NEXT, ["--rewind-play", "1850", "1950"])
+    check("rewind play: frame 1950 back to 1850" in out, out[-1500:])
+    saved = re.findall(r"Saved stage (\d+) in save slot 1", out)
+    check(saved == ["1", "2", "2"], f"saves {saved}")
+    check(save(d, 1)["stage"] == 2, "stage 2 kept")
+
+
+def case_rewind_across_stage_start(d):
+    _, _, out = make(d, VALUES, NEXT, ["--rewind-play", "1730", "1950"])
+    check("rewind play: frame 1950 back to 1730" in out, out[-1500:])
+    saved = re.findall(r"Saved stage (\d+) in save slot 1", out)
+    check(saved == ["1", "2", "2"], f"saves {saved} (none while rebuilding)")
+    check(save(d, 1)["stage"] == 2, "stage 2 kept")
+
+
+def case_rewind_same_stage(d):
+    _, _, out = make(d, VALUES, NEXT, ["--rewind-play", "2000", "2100"])
+    saved = re.findall(r"Saved stage (\d+) in save slot 1", out)
+    check(saved == ["1", "2"], f"saves {saved} (no new save within the stage)")
 
 
 def case_hard_practice(d):

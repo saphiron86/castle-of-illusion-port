@@ -179,6 +179,10 @@ public:
         // Per pixel, 0 for clear, or: attribute word | column << 16 | row << 21 (within its
         // sprite, as shown, before flips) | width - 1 << 26 | height - 1 << 28 | 1 << 31.
         std::vector<uint32_t> words;
+        // A look (the acorn's 3D model): `look` words a game pixel each way (w and h count them),
+        // each its colour: priority and palette bits (as an attribute word's) | colour index |
+        // 1 << 31; 0 for clear. 0: tile references, as above.
+        int look = 0;
     };
     struct Rotated {
         float x = 0, y = 0, angle = 0;

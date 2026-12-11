@@ -16,7 +16,7 @@ namespace bindings {
 enum Action {
     Up, Down, Left, Right, B, C, A, Start, Bubble,
     kPlayerActions,
-    Menu = kPlayerActions, FastForward, SaveState, LoadState,
+    Menu = kPlayerActions, FastForward, SaveState, LoadState, Screenshot, Rewind,
     kActions
 };
 constexpr int kPortActions = kActions - kPlayerActions;
@@ -71,6 +71,9 @@ bool key_held(int scancode);
 bool pad_held(SDL_Gamepad* pad, int input);
 uint8_t keyboard_buttons(int player_index);         // Button bits (bus.h)
 uint8_t pad_buttons(SDL_Gamepad* pad, int player_index);
+// How far a stick must be pushed to count (the left stick as the D-pad, the right stick's
+// directions as buttons), in percent of its travel (Game > Stick Deadzone); clamped to 10-90.
+void set_stick_deadzone(int percent);
 // The controller input an event newly presses (kPadNone: none). Every gamepad event must go
 // through it: the axes are told by the value before.
 int pad_pressed(const SDL_Event& event);

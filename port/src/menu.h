@@ -70,6 +70,10 @@ struct MenuState {
     bool* clear_fm;             // Enhancements > Audio, edited in place
     bool* clean_psg;            // edited in place
     bool* low_pass;             // edited in place
+    bool* extra_channels;       // edited in place
+    bool* surround;             // edited in place
+    int* surround_lfe;          // edited in place
+    int surround_channels;      // what plays: 6 or 8; 0: stereo
     bool* stage4_storm;         // Weather - Stage 4 (Enhancements > Graphics > Enhancements), edited in place
     // Save states (Game > Save, Load, Save Slot): the slot in use (1-5), each slot's line
     // (5), and why Save and Load are off now (nullptr: they aren't).
@@ -79,9 +83,15 @@ struct MenuState {
     const char* states_blocked;
     bool* save_slots;           // Game > Save Slots, edited in place
     bool crash_report;          // there is a crash report to copy (Debug)
+    bool* rewind;               // Enhancements > Gameplay > Rewind, edited in place
+    int* rewind_seconds;        // its length (30, 60 or 120), edited in place
+    const char* rewind_keys;    // the key and button bound to it, for the tooltip
+    int* color_vision;            // Video > Color Vision Deficiency (0-3, color_vision.h), edited in place; nullptr: not shown
+    int* color_vision_strength;   // its strength, percent, edited in place
+    int* menu_size;             // Video > Menu Size: 0 Auto, else percent of the normal size; edited in place
 };
 
-enum class MenuAction { None, Reset, Exit, ToggleWidescreen, ToggleFullscreen, ToggleEasyBounce, ToggleSmoothSwing, ToggleSmoothScroll, ToggleMdPlus, ImportMdPlus, OpenSettingsFolder, CopySystemInfo, CopyCrashReport, GoToStage, QuickSettings, OpenReleases, ToggleUpdateCheck, ToggleGpuRenderer, ToggleTexturePacks, ChooseTexturePack, AllEnhancements, SaveState, LoadState, ChooseSaveSlot };
+enum class MenuAction { None, Reset, Exit, ToggleWidescreen, ToggleFullscreen, ToggleEasyBounce, ToggleSmoothSwing, ToggleSmoothScroll, ToggleMdPlus, ImportMdPlus, OpenSettingsFolder, CopySystemInfo, CopyCrashReport, GoToStage, QuickSettings, OpenReleases, ToggleUpdateCheck, ToggleGpuRenderer, ToggleTexturePacks, ChooseTexturePack, AllEnhancements, SaveState, LoadState, ChooseSaveSlot, TimeAttack };
 
 struct MenuChoice {
     MenuAction action = MenuAction::None;

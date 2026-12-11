@@ -7,7 +7,7 @@ nav_order: 6
 
 MD+ is the CD-audio feature of the MegaSD and Mega EverDrive Pro cartridges: fan-made packs pair a patched ROM with a new soundtrack, which the cartridge plays from WAV files when the game asks. The port does the cartridge's part. A pack is not included; like the ROM, you supply it.
 
-The pack's ROM must be this game with the pack's changes (it is checked against yours), and the port's own patches and cheats still apply on top. The game's sound effects play as usual; its music is replaced. **Enhancements > Audio > MD+ Soundtrack** switches between the pack and the game's own music.
+The pack's ROM must be this game with the pack's changes (it is checked against yours), and the port's own patches and cheats still apply on top. The game's sound effects play as usual; its music is replaced. **Enhancements > Audio > MD+ Soundtrack** switches between the pack and the game's own music. Packs' tracks are mastered about 7 dB louder than the game's own music, so the port plays them at half their level, close to the game's.
 
 ## Windows, Linux and Steam Deck
 

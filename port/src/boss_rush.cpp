@@ -45,6 +45,8 @@ constexpr uint32_t kHardcore = 0x0D1000, kHardcoreRow = kHardcore, kHardcoreRedr
                    kOptionsWrap = kHardcore + 30;
 // Save Slots (save_slots.asm).
 constexpr uint32_t kSaveOptions = 0x0D1800, kSaveFrame = 0x0D1806, kSaveCursor = 0x0D180C;
+// Time Attack (time_attack.asm).
+constexpr uint32_t kTaHudFrame = 0x0D1C00, kTaHudLevelStart = 0x0D1C06;
 // Co-op (coop.asm, at its own address past Hardcore's).
 constexpr uint32_t kCoopObjects = 0x0D2000, kCoopCameraTarget = 0x0D2006, kCoopTouchHurts = 0x0D200C,
                    kCoopTouchHurts2 = 0x0D2012, kCoopBouncedOn = 0x0D2018, kCoopTouches = 0x0D201E,
@@ -61,7 +63,8 @@ constexpr uint32_t kCoopObjects = 0x0D2000, kCoopCameraTarget = 0x0D2006, kCoopT
                    kCoopFinaleCheck = 0x0D20B4, kCoopFinaleX = 0x0D20BA, kCoopFinaleArrive = 0x0D20C0,
                    kCoopFinaleWaiting = 0x0D20C6, kCoopOrb = 0x0D20CC, kCoopOrbBurst = 0x0D20D2,
                    kCoopDrawFlip = 0x0D20D8, kCoopOrbsGone = 0x0D20DE,
-                   kCoopOrbTiles = 0x0D20E4, kCoopSparkleD1 = 0x0D20EA, kCoopExitPower = 0x0D20EA,
+                   kCoopOrbTiles = 0x0D20E4, kCoopSparkleD1 = 0x0D20EA, kCoopExitPower = 0x0D20F0,
+                   kCoopSpringStart = 0x0D20F6, kCoopSpringEnd = 0x0D20FC,
                    kCoopSoundRoutine = 0x0D7FFC;
 // Co-op's art, made from the ROM when the co-op image is built (coop.asm's CoopArt): the orb
 // that traps Minnie (object $EA, stage 28; Nemesis-compressed at $05177C, 28 tiles), its
@@ -182,6 +185,18 @@ const std::vector<Patch>& coop_patches()
         {0x00F76E, {0x30, 0x28, 0x00, 0x10, 0x32, 0x28, 0x00, 0x14}, jsr(kCoopCameraTarget) + kNop, "camera target"},
         {0x00F6E4, {0x4E, 0xBA, 0x00, 0x34, 0x4E, 0xBA, 0x00, 0xBA}, jmp(kCoopScrolling) + kNop, "scrolling"},
         {0x00D486, {0x08, 0xB8, 0x00, 0x00, 0xF4, 0x04}, jmp(kCoopVIntUpload), "frame upload"},
+        // Co-op: the planes hold the 32 block columns from X/16 - 5 to X/16 + 26 (X - 80 to at
+        // least X + 416) instead of - 7 to + 24 (X - 112 to X + 385), so the zoomed-out view
+        // (X - 60 to X + 380) has room on the right for the pictures between frames and the
+        // upscalers' edges: there the old ring showed the blocks 512 pixels to the left (the
+        // user's jello over stage 7's walls). StreamColumn, StreamColumnAt's plane column,
+        // FillPlaneColumn and UpdateCamera's rows; the port moves the two blocks that differ
+        // when the image is switched (coop_ring_switched in main.cpp).
+        {0x00F9A4, {0x06, 0x41, 0x00, 0x18}, {0x06, 0x41, 0x00, 0x1A}, "planes: column ahead (right)"},
+        {0x00F9B2, {0x51, 0x41}, {0x5D, 0x41}, "planes: column ahead (left)"},
+        {0x00F9B6, {0x06, 0x40, 0x00, 0x60}, {0x06, 0x40, 0x00, 0x68}, "planes: its plane column"},
+        {0x00EE86, {0x51, 0x41}, {0x5D, 0x41}, "planes: filling"},
+        {0x00F926, {0x04, 0x40, 0x00, 0x70}, {0x04, 0x40, 0x00, 0x50}, "planes: rows from X - 80"},
         // Co-op: objects' tests against Mickey also try Player 2.
         {0x0092D2, {0x7E, 0x00, 0x4A, 0x38, 0xF4, 0x46}, jmp(kCoopTouchHurts), "TouchHurtsMickey"},
         {0x0092B2, {0x7E, 0x00, 0x4A, 0x38, 0xF4, 0x46}, jmp(kCoopTouchHurts2), "TouchHurtsMickey2"},
@@ -260,6 +275,11 @@ const std::vector<Patch>& coop_patches()
         {0x00CDF4, {0x33, 0x7C, 0xA5, 0x80, 0x00, 0x04}, jsr(kCoopOrbTiles), "finale: orbs' tiles"},
         {0x010AD8, {0x33, 0x7C, 0x00, 0xFC, 0x00, 0x10}, jmp(kCoopSparkleD1), "finale: sparkles from each orb"},
         {0x0006DC, {0x4A, 0x78, 0xF3, 0x22, 0x67, 0x40}, jsr(kCoopExitPower), "exit: either player's power"},
+        // Co-op: a spring's launch goes to the player who set it off (CoopSpringStart/End).
+        {0x00061A, {0x08, 0x28, 0x00, 0x00, 0x00, 0x0E}, jsr(kCoopSpringStart), "stage 7 spring: set off"},
+        {0x00065C, {0x53, 0x28, 0x00, 0x03, 0x4E, 0xFA, 0x16, 0xC4}, jmp(kCoopSpringEnd) + kNop, "stage 7 spring: launch over"},
+        {0x012F9E, {0x08, 0x28, 0x00, 0x00, 0x00, 0x0E}, jsr(kCoopSpringStart), "stage 9 spring: set off"},
+        {0x012FE2, {0x53, 0x28, 0x00, 0x03, 0x4E, 0xF9, 0x00, 0x00, 0x1D, 0x26}, jmp(kCoopSpringEnd) + kNop + kNop, "stage 9 spring: launch over"},
     };
     return list;
 }
@@ -408,6 +428,24 @@ std::string apply_coop(std::vector<uint8_t>& rom)
     return "";
 }
 
+std::string apply_time_attack(std::vector<uint8_t>& rom)
+{
+    // Boss Rush's two HUD hooks go to Time Attack's, which go on to them outside a run.
+    const std::vector<Patch> list = {
+        {0x009812, jmp(kHudFrame) + kNop, jmp(kTaHudFrame) + kNop, "score and HUD"},
+        {0x009680, jmp(kHudLevelStart), jmp(kTaHudLevelStart), "level start's end"},
+    };
+    for (const Patch& p : list)
+        if (p.address + p.original.size() > rom.size() || !std::equal(p.original.begin(), p.original.end(), rom.begin() + p.address)) {
+            char message[160];
+            std::snprintf(message, sizeof(message), "Time Attack: unexpected bytes at $%06X (%s)", p.address, p.what);
+            return message;
+        }
+    for (const Patch& p : list)
+        std::copy(p.replacement.begin(), p.replacement.end(), rom.begin() + p.address);
+    return "";
+}
+
 std::string apply_boss_rush(std::vector<uint8_t>& rom)
 {
     for (const Patch& p : patches())
@@ -425,4 +463,15 @@ std::string apply_boss_rush(std::vector<uint8_t>& rom)
     for (const Patch& p : patches())
         std::copy(p.replacement.begin(), p.replacement.end(), rom.begin() + p.address);
     return "";
+}
+
+uint64_t port_code_hash()
+{
+    static const uint64_t hash = [] {
+        uint64_t h = 0xCBF29CE484222325ull;         // (FNV-1a)
+        for (uint8_t b : kBossRushCode)
+            h = (h ^ b) * 0x100000001B3ull;
+        return h;
+    }();
+    return hash;
 }

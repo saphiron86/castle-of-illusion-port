@@ -32,6 +32,7 @@ CASES = [
     ("native, widescreen, MD+ on", ["--mdplus"], 1100, 1800),
     ("interpreter (--no-native), widescreen", ["--no-native", "--no-mdplus"], 1100, 1800),
     ("native, 4:3", ["--no-widescreen", "--no-mdplus"], 1100, 1800),
+    ("native, Extra Sound Channels, saved with effects playing", ["--no-mdplus", "--extra-sound-channels"], 928, 1500),
     ("native, co-op", COOP, 1100, 1800),
     ("interpreter, co-op", ["--no-native"] + COOP, 1100, 1800),
     ("native, saved before Player 2 joins", COOP, 250, 1200),

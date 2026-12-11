@@ -100,6 +100,34 @@ The 68000 uses this through `SetSoundLoopRelease` (`$002412`): it writes 0 just 
 
 Music and effects share the chips' channels: the game's effects play on FM channel 3 and PSG channel 3, on the music's own. But at any moment a channel is played by one or the other, and the driver keeps a separate track for each: its effect tracks are at Z80 `$1E20` (8 of `$30` bytes: two for the `$C7`-`$CF` effects, then FM 3-6 and PSG 1-3). Bit 7 of a track's first byte is set while it plays, and the second byte is its channel. So the port mixes each channel at the volume of whichever is playing on it (`Sound::update_owners` in `sound.cpp`; PSG 3's noise goes with it). An FM channel stays the effect's until the music keys a note on there, so a fading note keeps its volume. The driver runs as it always does, and with everything at 100% the samples are mixed exactly as without it. The other ways effects and music affect each other are the game's: an effect still takes its channel from the music while it plays.
 
+### Dropped effects, and Extra Sound Channels
+
+Every effect plays on FM channel 3, PSG channel 3 or both, and the driver has one effect track for each channel. A request is accepted only if its priority (a byte for each ID at ROM `$07003E`, index ID - `$81`) is at least that of the last effect accepted, which holds until an effect track ends; otherwise `z80_PickSound` throws it away. An accepted effect replaces the one on its channel. The music's track on that channel goes on silently until the effect ends. The mailbox `$1C0A` holds one request, so one could also be overwritten before the Z80 reads it.
+
+With **Extra Sound Channels** on (`effect_voices.cpp`), the port takes the 68000's writes of effects (`$A0`-`$C6` and `$C8`-`$CF`, except `$C1`) to `$1C0A`, and they never reach the main driver. Each starts a voice: a Z80, a YM2612 and a PSG running a copy of the driver, booted and idle just before a timer B tick, so every effect starts about 2 ms after its request. Of a voice's YM2612 only FM 3 is computed, and a voice costs nothing while it has no effect.
+
+- **Voices don't run out.** They are made as needed. An effect asked for again while it plays restarts on a new voice and the old one fades out over 5 ms, as the original restarts it, so there is at most one voice for each effect and the few fading out.
+- **The same loudness.** A voice's FM 3 and PSG go through the same conversion as the main chips and are added to them before the output filters. Only when voices play and the sum passes 32000 of 32767 does a limiter turn the whole mix down, recovering over 150 ms.
+- **The pause sound `$C1` stays with the main driver.** Its data silences the music before its first note and pauses the driver after its last (commands `$FC`), so it takes nothing from the music. The voices stand still while the game is paused and then go on where they were.
+- **Music and the commands `$D0`-`$D3` go to the main driver.** When it resets its playback because new music starts, effects that end by themselves ring out; when it does for another reason (`$D1`, or a fade's end) the voices fade out.
+- **Looping effects** (`$B3` and `$C8`, command `$FD`) get `Mbox_LoopRelease` as the main driver does. One nobody releases ends with new music (with MD+, with a new track), a stop, a reset, or when the game leaves the state it started in.
+- **An effect's end.** The driver lets its last note go and the voice stops when it has died away. The one effect that leaves a note held fades out over 50 ms; on the console the music's next note there ends it.
+- **The game runs the same.** The 68000 never reads Z80 RAM. Save states hold the voices that are playing; a state from before has none.
+
+### Surround
+
+With **Surround** on Auto and a sound device of 6 or 8 channels, the output is mixed for the speakers (`surround.cpp`). The sound code then also gives the music and the effects apart (`Sound::parts`): each FM and PSG channel goes to whichever of the two is playing on it, as for Game > Volume, and the voices of Extra Sound Channels are effects. Each of the two has its own output filters (DC block, Model 1 Low-Pass). The chips run the same, and in stereo nothing is mixed differently. The MD+ stream has a mixer of its own.
+
+| Speaker | Music and MD+ | Effects | Thunder |
+|---|---|---|---|
+| Front left, right | as in stereo | 0.39 of those on both sides; those panned to it, 0.78 | 0.7 of their side |
+| Centre | - | 0.96 of those on both sides | 0.7 of the mean |
+| Surrounds (5.1) | 0.6, 12 ms later | - | 0.7 of their side |
+| Sides, backs (7.1) | 0.6, 10 ms later; 0.5, 15 ms later | - | 0.7 of their side |
+| LFE, below 80 or 120 Hz (24 dB an octave) | 0.15 of the mean | - | 0.9 of the mean |
+
+The effects play a little quieter than in stereo (0.78, about -2 dB: with speakers around them they sounded louder), three quarters of their power from the centre. Four effects (`$A8`, `$C0`, `$C3`, `$C4`) are panned to one side for part of their length; those parts stay there. If a speaker of the game's mix would pass 32000 of 32767, all of them dip together and recover over 150 ms. SDL reports the device's speakers on Windows and Linux; on Android it only opens stereo by default, so the port asks Android whether an HDMI output takes 6 or 8 channels and opens those (`android_audio.cpp`). The sound then goes out as multichannel PCM; a TV between the box and the receiver may mix it down to stereo (many only pass surround on to eARC when it is Dolby or DTS), and then Surround is best Off.
+
 ## Other Z80 bus requests
 
 Most `Z80_BusReq` writes in the game (over 70) are not mailbox traffic. VInt and the VDP helpers request the bus around DMA transfers and release it afterwards, which keeps the Z80 off the bus during DMA on the real console. In the port these requests only need to be accepted; the emulated Z80 can keep running.

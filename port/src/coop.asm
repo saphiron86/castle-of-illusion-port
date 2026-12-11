@@ -169,7 +169,9 @@ CoopHurts2Replay:
 	jmp	(CoopOrbsGone).l	; $0D20DE
 	jmp	(CoopOrbTiles).l	; $0D20E4
 	jmp	(CoopSparkleD1).l	; $0D20EA
-	jmp	(CoopExitPower).l	; $0D20EA
+	jmp	(CoopExitPower).l	; $0D20F0
+	jmp	(CoopSpringStart).l	; $0D20F6
+	jmp	(CoopSpringEnd).l	; $0D20FC
 
 ; The stage's exit (object $07, $0006DC, in place of tst.w (Power).w / beq.s to its rts): it
 ; takes nobody while Mickey's power is 0, and Mickey's is Player 1's, so with Player 1 out of
@@ -189,6 +191,30 @@ CoopExitPower:
 	addq.l	#4,a7			; (the exit's own rts)
 .yes:
 	rts
+
+; The springs (stage 7's at $0005F8, stage 9's boss's, object $D7): stood on, the spring goes on
+; to its launch, which for several frames writes Mickey's Y speed itself ($FFFFDC1C, absolute;
+; stage 7's also his $F406 and MickeyGround), stood on or not. Set off by Player 2 (run with him
+; in Mickey's place, CoopAfterObject), it went on with Mickey once Player 2 had left it: Mickey
+; was thrown up from wherever he was, or went extra high on his own spring at the same time (the
+; user's stage 9 report). Bit 6 of $E marks a launch that is Player 2's (CoopSpringStart, in
+; place of the routine's btst #0,$E(a0)), and CoopAfterObject runs it with him in Mickey's place
+; until it ends (CoopSpringEnd, in place of its subq.b #1,3(a0) and jmp SetAnimation0).
+CoopSpringStart:
+	btst	#0,$E(a0)
+	beq.s	.done			; not stood on (Z set, for its beq)
+	bclr	#6,$E(a0)
+	tst.b	(P2Running).w		; Player 2 in Mickey's place: his launch
+	beq.s	.mickey
+	bset	#6,$E(a0)
+.mickey:
+	btst	#0,$E(a0)		; (Z clear again)
+.done:
+	rts
+CoopSpringEnd:
+	bclr	#6,$E(a0)
+	subq.b	#1,3(a0)
+	jmp	($001D26).l		; SetAnimation0
 
 ; MickeySolidObject ($00C142, in place of bclr #0,$E(a1); $00C200 and $00C33C, in place of
 ; bset #0,$E(a1)): the solid object's "stood on" bit is bit 0 for Mickey and bit 4 for Player 2
@@ -428,10 +454,12 @@ CoopAfterObject:
 	; (a spring's launch, through Mickey's slot) goes to Player 2.
 	btst	#5,2(a0)		; solid objects only (ObjFlags bit 5, as MickeySolidObjects)
 	beq.s	.run
-	btst	#4,$E(a0)
-	beq.s	.run
 	btst	#0,$E(a0)
 	bne.s	.run
+	btst	#6,$E(a0)		; a spring's launch of Player 2 (CoopSpringStart)
+	bne.s	.launch
+	btst	#4,$E(a0)
+	beq.s	.run
 	bsr.w	CoopCanTest
 	bne.s	.run
 	move.w	(a0),d0			; (CoopCanTest used d0: RunObject takes the ID in it)
@@ -440,6 +468,15 @@ CoopAfterObject:
 	jsr	(RunObject).l
 	movea.l	8(a7),a1		; the object (the loop's a0)
 	bclr	#0,$E(a1)
+	bra.s	.ran
+.launch:
+	tst.b	(P2Active).w		; (in the level, playing or not: the writes go to his own state)
+	beq.s	.run
+	tst.b	(P2Running).w
+	bne.s	.run
+	move.w	(a0),d0
+	bsr.w	CoopForObject
+	jsr	(RunObject).l
 	bra.s	.ran
 .run:
 	move.w	(a0),d0			; its ID again: CoopCanTest sets d0 when he can't be tested
@@ -1119,9 +1156,25 @@ CoopRevive:
 	clr.l	$1C(a0)
 	bclr	#2,2(a0)
 	bclr	#2,$31(a0)
-	bclr	#7,4(a0)		; his sprites' priority as before the bubble
+	; His sprites' priority: as before the bubble when he went in himself (he kept his power),
+	; but after a death as MickeyStart gives it ($00AFE4: in front of the planes' high tiles
+	; only in the castle, level 5, and the library's last parts, level 3 act 8 on). The power's
+	; death sets it ($00AF26), and alone the level starts again; kept, a player rescued after
+	; it was drawn in front of stage 10's water and stage 11's waterfalls (the user's reports).
+	bclr	#7,4(a0)
+	btst	#1,d2
+	beq.s	.level
 	btst	#2,d2
 	beq.s	.priority
+	bra.s	.front
+.level:
+	cmpi.w	#5,($FFFFFF44).w	; Level
+	beq.s	.front
+	cmpi.w	#3,($FFFFFF44).w
+	bne.s	.priority
+	cmpi.w	#8,($FFFFFF46).w	; Act
+	bcs.s	.priority
+.front:
 	bset	#7,4(a0)
 .priority:
 	clr.b	($FFFFF450).w
@@ -1423,6 +1476,29 @@ CoopAfterBoth:
 .stage:
 	jsr	($009686).l		; PlayStageMusic (not seen yet: joined mid-level)
 .music:
+	; Both playing and flashing (hit, or back from a bubble): their blinks in step. Mickey's
+	; blink shows him on the frames his timer is odd (MickeyFlash, $00B794); hit a frame or
+	; three apart, the two blinked in turn, and standing together a red and a blue Mickey took
+	; turns every frame (the user's "flickering on Mickey"). The later one's timer (the larger)
+	; loses a frame to match.
+	tst.w	(CoopStatus).w
+	bne.s	.blinks
+	move.b	(MickeyFlashing).w,d0
+	beq.s	.blinks
+	move.b	(P2State+120).w,d1	; his $F446
+	beq.s	.blinks
+	eor.b	d0,d1
+	btst	#0,d1
+	beq.s	.blinks
+	lea	(MickeyFlashing).w,a1
+	cmp.b	(P2State+120).w,d0
+	bhs.s	.later
+	lea	(P2State+120).w,a1
+.later:
+	cmpi.b	#1,(a1)
+	bls.s	.blinks
+	subq.b	#1,(a1)
+.blinks:
 	moveq	#1,d0			; Player 2, then Mickey
 .player:
 	bsr.s	CoopPlayerStep

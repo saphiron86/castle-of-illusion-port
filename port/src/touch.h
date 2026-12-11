@@ -22,6 +22,10 @@ uint8_t touch_buttons();
 // True once after the menu button is tapped.
 bool touch_menu_tapped();
 
+// Where the controls in the top right corner (the menu button, and Rewind under it) begin, from
+// the left: things shown at the top right keep left of it. The screen's width while hidden.
+float touch_top_right_left();
+
 // Lets go of every finger (the menu opened over them).
 void touch_release();
 
@@ -32,11 +36,20 @@ void touch_show_fast_forward(bool shown);
 // A finger holds the fast forward button (while it is shown).
 bool touch_fast_forward();
 
+// Shows the Rewind button (<<) or hides
+// it: shown while Rewind is on and allowed (rewind.h), in the corner TouchLook chooses; bottom
+// right, not during the story scenes (fast forward's place then). It is not a game button.
+void touch_show_rewind(bool shown);
+
+// A finger holds the Rewind button (while it is shown).
+bool touch_rewind();
+
 // How the controls look (Game > Controls... > Touch): size and opacity in percent, and how far
 // the D-pad and the buttons are moved in from the sides and up from the bottom, in hundredths of
 // the screen's height. All as at first: {}.
 struct TouchLook {
     int size = 100, opacity = 100, in = 0, up = 0;
+    int rewind_corner = 0;          // the Rewind button's: 0 bottom right, 1 bottom left, 2 top left, 3 top right
 };
 void touch_set_look(const TouchLook& look);
 

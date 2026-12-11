@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include "boss_rush.h"                              // nemesis_decode
+#include "color_vision.h"
 #include "fade.h"                                   // PaletteOverride
 
 namespace storm {
@@ -34,6 +36,7 @@ constexpr SplashFrame kSplash[kSplashFrames] = {
     {{{0x32C, 3, 2, -24, -16}, {0x332, 3, 2, 0, -16}}, 2, 6},
 };
 
+float g_clap = 0;                   // take_clap
 struct Flash { int start; float peak; };
 struct Thunder { int at; float volume; };
 
@@ -196,16 +199,17 @@ float open_sky()
 }
 
 // A thunderclap: a crack (bright noise, louder when near), then a rumble of low noise rolling
-// on for a few seconds. Made up here, not the game's sound.
+// on for a few seconds (each one 1-2 times as long as the shortest). Made up here, not the game's sound.
 void start_thunder(float volume, int rate)
 {
-    const int samples = (int)(rate * 3.6);
+    const float length = 1.0f + next_random();
+    const int samples = (int)(rate * 3.6 * length);
     g_voice.assign((size_t)samples * 2, 0.0f);
     g_voice_at = 0;
     // A few rolls: bumps in the rumble's loudness.
     struct Roll { float at, width, height; } rolls[5];
     for (Roll& r : rolls)
-        r = {0.15f + next_random() * 1.6f, 0.12f + next_random() * 0.35f, 0.4f + next_random() * 0.6f};
+        r = {0.15f + next_random() * 1.6f * length, 0.12f + next_random() * 0.35f, 0.4f + next_random() * 0.6f};
     const float crack = std::clamp((volume - 0.55f) * 2.2f, 0.0f, 1.0f);
     float brown[2] = {}, low1[2] = {}, low2[2] = {}, crack_lp[2] = {};
     const float k1 = 1 - std::exp(-2 * 3.14159f * 140.0f / rate);
@@ -214,7 +218,7 @@ void start_thunder(float volume, int rate)
     float peak = 0;
     for (int i = 0; i < samples; i++) {
         const float t = (float)i / rate;
-        float env = std::min(1.0f, t / 0.04f) * std::exp(-t / 1.3f);
+        float env = std::min(1.0f, t / 0.04f) * std::exp(-t / (1.3f * length));
         float roll = 0.35f;
         for (const Roll& r : rolls) {
             const float d = (t - r.at) / r.width;
@@ -302,6 +306,8 @@ void update(const uint8_t* ram, const std::vector<uint8_t>& rom, bool enabled)
                     g.flashes.end());
 }
 
+float take_clap() { return std::exchange(g_clap, 0.0f); }
+
 bool flashing() { return g.active && flash_at(g.frame) > 0; }
 
 void apply(PaletteOverride& pal, double back)
@@ -344,21 +350,44 @@ bool picture(Picture& out, double back)
     out.level_height = g_level_height;
     out.splash = g_splash.empty() ? nullptr : &g_splash;
     out.splash_version = g_splash_version;
+    if (color_vision::on() && !g_splash.empty()) {   // Color Vision Deficiency: the splash's colours as shown
+        static std::vector<uint32_t> shown;
+        static uint32_t shown_for = 0;
+        static unsigned shown_mode = 0;
+        if (shown.size() != g_splash.size() || shown_for != g_splash_version || shown_mode != color_vision::version()) {
+            shown.resize(g_splash.size());
+            for (size_t i = 0; i < g_splash.size(); i++) {    // (0xAABBGGRR)
+                const uint32_t c = g_splash[i];
+                const uint32_t argb = color_vision::apply((c & 0xFF00FF00u) | (c >> 16 & 0xFF) | (c & 0xFF) << 16);
+                shown[i] = (argb & 0xFF00FF00u) | (argb >> 16 & 0xFF) | (argb & 0xFF) << 16;
+            }
+            shown_for = g_splash_version, shown_mode = color_vision::version();
+        }
+        out.splash = &shown;
+        out.splash_version = g_splash_version + (color_vision::version() << 16);
+    }
     return out.strength > 0;
 }
 
-void mix(std::vector<int16_t>& audio, int sample_rate, float gain)
+void mix(std::vector<int16_t>& audio, int sample_rate, float gain, std::vector<float>* apart)
 {
+    if (apart)
+        apart->clear();
     for (size_t i = 0; i < g.thunders.size();)
         if (g.frame >= g.thunders[i].at) {
             start_thunder(g.thunders[i].volume, sample_rate);
+            g_clap = g.thunders[i].volume;
             g.thunders.erase(g.thunders.begin() + (long)i);
         } else {
             i++;
         }
     if (g_voice_at >= g_voice.size())
         return;
+    if (apart)
+        apart->assign(audio.size(), 0.0f);
     for (size_t i = 0; i < audio.size() && g_voice_at < g_voice.size(); i++, g_voice_at++) {
+        if (apart)
+            (*apart)[i] = g_voice[g_voice_at] * gain * 32767.0f;
         const int v = audio[i] + (int)std::lround(g_voice[g_voice_at] * gain * 32767.0f);
         audio[i] = (int16_t)std::clamp(v, -32768, 32767);
     }

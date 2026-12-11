@@ -5,6 +5,7 @@
 #include <string>
 
 #include "bindings.h"
+#include "rumble.h"
 #include "settings.h"
 #include "touch.h"
 
@@ -131,7 +132,8 @@ void table(int player, int first, int last)
     // The game's buttons in the order a player thinks of them.
     static constexpr int kOrder[bindings::kActions] = {
         bindings::Up, bindings::Down, bindings::Left, bindings::Right, bindings::A, bindings::B, bindings::C, bindings::Start,
-        bindings::Bubble, bindings::Menu, bindings::FastForward, bindings::SaveState, bindings::LoadState};
+        bindings::Bubble, bindings::Menu, bindings::FastForward, bindings::SaveState, bindings::LoadState,
+        bindings::Screenshot, bindings::Rewind};
     for (int i = first; i < last; i++) {
         const int action = kOrder[i];
 #ifdef __ANDROID__
@@ -162,6 +164,16 @@ bool touch_settings()
     slider("Opacity", &s.touch_opacity, 20, 200, "%d%%");
     slider("In from the Sides", &s.touch_in, 0, 30, "%d");
     slider("Up from the Bottom", &s.touch_up, 0, 40, "%d");
+    static constexpr const char* kCorners[4] = {"Bottom Right", "Bottom Left", "Top Left", "Top Right"};
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+    int corner = std::clamp(s.touch_rewind_corner, 0, 3);
+    if (ImGui::Combo("Rewind Button", &corner, kCorners, 4) && corner != s.touch_rewind_corner) {
+        s.touch_rewind_corner = corner;
+        save = true;
+    }
+    ImGui::SetItemTooltip("The corner the Rewind button (<<) sits in, while Rewind is on\n"
+                          "(Enhancements > Gameplay). Bottom right, it gives way to fast forward\n"
+                          "in the story scenes.");
     ImGui::Spacing();
     if (ImGui::Button("Reset Touch Controls")) {
         const Settings defaults;
@@ -169,6 +181,7 @@ bool touch_settings()
         s.touch_opacity = defaults.touch_opacity;
         s.touch_in = defaults.touch_in;
         s.touch_up = defaults.touch_up;
+        s.touch_rewind_corner = defaults.touch_rewind_corner;
         save = true;
     }
     return save;
@@ -200,6 +213,25 @@ bool controls_menu_items()
         slider("Sound Effects", &g_settings->effects_volume);
         ImGui::EndMenu();
     }
+    const bool can_rumble = rumble::available();
+    if (!can_rumble)
+        ImGui::BeginDisabled();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8);
+    ImGui::SliderInt("Rumble Intensity", &g_settings->rumble, 0, 100,
+                     g_settings->rumble <= 0 ? "Off" : "%d%%", ImGuiSliderFlags_AlwaysClamp);
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        save = true;
+        rumble::test_pulse(g_settings->rumble);
+    }
+    if (!can_rumble)
+        ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip(can_rumble ? "How strongly the controller rumbles; 0 is off."
+                                     : "No controller that can rumble is connected.");
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8);
+    ImGui::SliderInt("Stick Deadzone", &g_settings->stick_deadzone, 10, 90, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+    save |= ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::SetItemTooltip("How far a stick must be pushed before it counts as a direction: lower\nreacts to a lighter push, higher ignores a worn stick's drift. 40%% at first.");
     return save;
 }
 

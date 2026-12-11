@@ -33,6 +33,10 @@ public:
     std::function<void()> at_main_loop;
     // Optional: run every time the main loop reads GameState, before its routine (Save Slots).
     void (*each_main_loop)(Bus& bus) = nullptr;
+    // The sound effects the game asked for since rumble::frame last looked (rumble.cpp reads
+    // and clears them; the game and the sound driver never see this).
+    uint8_t sfx_requests[16] = {};
+    int sfx_request_count = 0;
     std::vector<uint16_t> watches;  // RAM words (low 16 bits of the address) whose writes are logged
     Vdp* vdp = nullptr;
     Sound* sound = nullptr;

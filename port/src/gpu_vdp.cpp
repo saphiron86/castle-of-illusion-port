@@ -308,6 +308,7 @@ uniform uint chain_pos[8], drum_pos[3], drum_size[3], drum_tiles[3], glide_pos[1
 uniform int chain_len[8], chain_anchor[8];
 uniform vec4 turn_rot[8];
 uniform ivec4 turn_pic[8];
+uniform int turn_look[8];                    // (Smooth Animation's looks: texels a game pixel; 0: tiles)
 uniform ivec2 turn_clip_size[8];
 uniform vec2 turn_clip_at[8];
 int last_entry;                                     // plane_pixel's last name table entry
@@ -1379,6 +1380,7 @@ void main()
     for (int i = 0; i < count; i++) {
         uint e = L(57 + 2 * i);
         int cells_w, cells_h, cx, attr, row, sxs, sys;
+        int direct = -1;                        // (a look's colour index; -1: from the tile)
 #ifndef LEAN
 #ifdef NO_TURNED
         if (false) {                            // (a program without turned pictures)
@@ -1407,9 +1409,15 @@ void main()
                     || texelFetch(rot_tex, ivec2(clip - 1 + int(qx), 1 + int(qy)), 0).r == 0u)
                     continue;
             }
-            uint pword = texelFetch(rot_tex, ivec2(pic.x + int(u), 1 + int(v)), 0).r;
+            int look = turn_look[k];                // (a look: texels a pixel)
+            float lk = float(max(look, 1));
+            uint pword = texelFetch(rot_tex, ivec2(pic.x + int(u * lk), 1 + int(v * lk)), 0).r;
             if (pword == 0u)
                 continue;
+            if (look > 0) {                     // its own colour (the acorn's 3D model)
+                direct = int(pword & 15u);
+                pword = (pword & 0xE000u) | 1u << 31;
+            }
             attr = int(pword & 0xFFFFu);
             cx = int((pword >> 16) & 31u);
             cells_w = int((pword >> 26) & 3u) + 1;
@@ -1439,9 +1447,9 @@ void main()
         int col = (attr & 0x0800) != 0 ? cells_w * 8 - 1 - cx : cx;
         int tile = (attr & 0x7FF) + (col >> 3) * cells_h + (row >> 3);
         int pair = vb(tile * 32 + (row & 7) * 4 + ((col & 7) >> 1));
-        int pixel = (col & 1) != 0 ? pair & 15 : pair >> 4;
+        int pixel = direct >= 0 ? direct : (col & 1) != 0 ? pair & 15 : pair >> 4;
 #ifndef LEAN
-        if (hd_on != 0) {                       // an art pack's picture of the tile
+        if (hd_on != 0 && direct < 0) {         // an art pack's picture of the tile
             int tx = (col & 7) * hd_scale + ((attr & 0x0800) != 0 ? hd_scale - 1 - sxs : sxs);
             int ty = (row & 7) * hd_scale + ((attr & 0x1000) != 0 ? hd_scale - 1 - sys : sys);
             uint c;
@@ -1729,6 +1737,8 @@ constexpr double kFirstGuess = 5.0;
 
 std::string pref_file(const char* name)
 {
+    if (const char* test = SDL_getenv("COI_SETTINGS_DIR"); test && *test)   // (settings_folder's test folder)
+        return std::string(test) + "/" + name;
     char* dir = SDL_GetPrefPath("CastleOfIllusion", "Port");   // (settings.cpp's folder)
     if (!dir)
         return {};
@@ -2979,7 +2989,9 @@ void GpuVdp::take_rotated(const Vdp& vdp)
         auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
         uint32_t* head = &words[k * 16];
         head[0] = bits(c), head[1] = bits(s), head[2] = bits(pic.pivot_x), head[3] = bits(pic.pivot_y);
-        head[4] = (uint32_t)column, head[5] = (uint32_t)pic.w, head[6] = (uint32_t)pic.h;
+        const int look = std::max(pic.look, 1);    // (a look: its size in game pixels, and texels a pixel)
+        head[4] = (uint32_t)column, head[5] = (uint32_t)(pic.w / look), head[6] = (uint32_t)(pic.h / look);
+        head[12] = (uint32_t)pic.look;
         for (int y = 0; y < pic.h; y++)
             std::memcpy(&words[(size_t)(1 + y) * kRotWidth + column], &pic.words[(size_t)y * pic.w], (size_t)pic.w * 4);
         column += pic.w;
@@ -3282,7 +3294,7 @@ void GpuVdp::take_pack(const Vdp& vdp)
         }
         // Smooth Animation's upright pictures: their pieces, though the game shows other frames.
         for (const Vdp::RotatedPicture& pic : vdp.rotated_pictures)
-            for (uint32_t word : pic.words) {
+            for (uint32_t word : pic.look ? std::vector<uint32_t>() : pic.words) {   // (a look has no pieces)
                 if (!word || ((word >> 16) & 31) || ((word >> 21) & 31))
                     continue;                       // (each piece once: its first pixel)
                 const int w = ((word >> 26) & 3) + 1, h = ((word >> 28) & 3) + 1, first = word & 0x7FF;
@@ -3474,7 +3486,7 @@ void GpuVdp::effect_uniforms(unsigned prog)
     const int spinners = (int)std::min<uint32_t>(w[128], 2), cyclers = (int)std::min<uint32_t>(w[940], 4);
     const int chains = (int)std::min<uint32_t>(row33[910], 8), drums = (int)std::min<uint32_t>(w[1003], 3);
     const int gliders = (int)std::min<uint32_t>(w[840], 12);
-    GLint first[2] = {}, plane[2] = {}, len[8] = {}, anchor[8] = {}, pic[8 * 4] = {}, clip_size[8 * 2] = {};
+    GLint first[2] = {}, plane[2] = {}, len[8] = {}, anchor[8] = {}, pic[8 * 4] = {}, clip_size[8 * 2] = {}, look[8] = {};
     GLuint set[4] = {}, chain[8] = {}, dpos[3] = {}, dsize[3] = {}, dtiles[3] = {}, gpos[12] = {};
     float rot[8 * 4] = {}, clip_at[8 * 2] = {};
     for (int k = 0; k < spinners; k++)
@@ -3495,6 +3507,7 @@ void GpuVdp::effect_uniforms(unsigned prog)
             rot[k * 4 + i] = f(h[i]), pic[k * 4 + i] = (GLint)h[i == 3 ? 7 : 4 + i];
         clip_size[k * 2] = (GLint)h[8], clip_size[k * 2 + 1] = (GLint)h[9];
         clip_at[k * 2] = f(h[10]), clip_at[k * 2 + 1] = f(h[11]);
+        look[k] = (GLint)h[12];
     }
     glUniform1i(loc("spin_n"), spinners);
     glUniform1i(loc("cycle_n"), cyclers);
@@ -3519,6 +3532,7 @@ void GpuVdp::effect_uniforms(unsigned prog)
     glUniform4iv(loc("turn_pic"), 8, pic);
     glUniform2iv(loc("turn_clip_size"), 8, clip_size);
     glUniform2fv(loc("turn_clip_at"), 8, clip_at);
+    glUniform1iv(loc("turn_look"), 8, look);
 }
 
 void GpuVdp::water_prepass(int view_left)

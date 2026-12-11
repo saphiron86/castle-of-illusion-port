@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <unordered_map>
 
 namespace smooth_animation {
@@ -59,6 +60,11 @@ struct Kind {
     // picture is widened a little past its edge (drawn only inside the frames' outline, with
     // clip_to_frames), so its edge stays whole as it turns.
     uint16_t unlit = 0;
+    // Stage 5's acorn: drawn as a 3D model tumbling smoothly (see AcornModel).
+    bool acorn = false;
+    // Stage 5's boss leaning back (anim $06) or getting up (anim $08): drawn tipping smoothly
+    // (see LeanModel).
+    bool lean = false;
 };
 constexpr Kind kKinds[] = {
     {0x54, 8},                                      // BigApple: stage 2's giant apple
@@ -83,6 +89,13 @@ constexpr Kind kKinds[] = {
     // at the top). Drawn without the light (colours 12 and 13, the light and its grey; the
     // surface is 14 and 15), frame 0 rolling with its travel, 24 pixels round.
     {0x4C, 0, 0x44, false, 0, 0, 0, 0, -1, 0, 0, true, 24.0f, (1 << 12) | (1 << 13)},
+    // Acorn: stage 5's boss's acorns, anim $02 (6 drawings of a tumble, 7 frames each): a 3D
+    // model turning smoothly through them.
+    {0xDA, 0, 0x02, false, 0, 0, 0, 0, -1, 0, 0, false, 0, 0, true},
+    // OldOakTree leaning back onto its rings before it rolls (anim $06: the face, then halfway
+    // for 11 frames) and getting up after (anim $08: halfway, then the face, 11 frames each).
+    {0xD9, 0, 0x06, false, 0, 0, 0, 0, -1, 0, 0, false, 0, 0, false, true},
+    {0xD9, 0, 0x08, false, 0, 0, 0, 0, -1, 0, 0, false, 0, 0, false, true},
 };
 
 struct State {
@@ -1150,10 +1163,431 @@ void flip_upside_down(Vdp& vdp)
     }
 }
 
+// Stage 5's acorns (Acorn $DA, anim $02): six drawings of a tumble, each held 7 frames, drawn
+// instead as a 3D model turning smoothly through them (docs/notes/smooth-animation.md). A ball
+// (radius 7) with a cap (a spherical cap of half-angle 100 degrees about kAcornCap), each
+// drawing's orientation fitted to where its cap is (kAcornTurn, quaternions w x y z: the
+// drawings are about an even turn of 60 degrees each about the screen's horizontal, the 5th
+// some 48 degrees off it), turned between them by slerp. Its look comes from the game's own
+// drawings, read from VRAM (no art here):
+// - the cap's hatching: the two drawings that show it face-on, their cap pixels turned back
+//   into the ball's coordinates, laid flat about its pole in squares a game pixel across;
+// - the nut's colours (its light): by screen place, voted from all six drawings, so its
+//   highlight stays where the game draws it;
+// - its outline: each drawing's own rows, blended from one drawing's to the next's, the ball
+//   squeezed inside it.
+constexpr float kAcornR = 7.0f;
+constexpr float kAcornCap[3] = {0.64279f, -0.66341f, -0.38302f};
+constexpr float kAcornCapCos = -0.17365f;
+constexpr float kAcornTurn[6][4] = {
+    {0.9986f, 0.04042f, 0.02729f, 0.02056f}, {0.8723f, 0.45669f, -0.16546f, 0.05615f},
+    {0.48841f, 0.87238f, -0.01665f, 0.01109f}, {-0.02659f, 0.99838f, 0.02783f, 0.04184f},
+    {0.50651f, -0.76046f, 0.24416f, 0.32486f}, {0.84161f, -0.53836f, -0.03812f, 0.02034f},
+};
+struct V3 { float x, y, z; };
+V3 operator*(float k, V3 v) { return {k * v.x, k * v.y, k * v.z}; }
+V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+V3 norm(V3 v) { return (1.0f / std::sqrt(dot(v, v))) * v; }
+struct M3 { V3 r[3]; };                             // rows
+M3 quat_matrix(const float* q)
+{
+    float w = q[0], x = q[1], y = q[2], z = q[3];
+    const float n = std::sqrt(w * w + x * x + y * y + z * z);
+    w /= n, x /= n, y /= n, z /= n;
+    return {{{1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)},
+             {2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)},
+             {2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)}}};
+}
+V3 times_transposed(const M3& m, V3 v)              // (screen to the ball's own coordinates)
+{
+    return {m.r[0].x * v.x + m.r[1].x * v.y + m.r[2].x * v.z,
+            m.r[0].y * v.x + m.r[1].y * v.y + m.r[2].y * v.z,
+            m.r[0].z * v.x + m.r[1].z * v.y + m.r[2].z * v.z};
+}
+M3 acorn_turn_at(double pos)                        // the orientation `pos` drawings on (slerp)
+{
+    pos = std::fmod(std::fmod(pos, 6.0) + 6.0, 6.0);
+    const int k0 = (int)pos;
+    const float t = (float)(pos - k0);
+    float a[4], b[4], d = 0;
+    for (int i = 0; i < 4; i++)
+        a[i] = kAcornTurn[k0][i], b[i] = kAcornTurn[(k0 + 1) % 6][i], d += a[i] * b[i];
+    if (d < 0)
+        for (int i = 0; i < 4; i++)
+            b[i] = -b[i];
+    d = std::min(1.0f, std::fabs(d));
+    const float th = std::acos(d);
+    float q[4];
+    for (int i = 0; i < 4; i++)
+        q[i] = th < 1e-5f ? a[i] : (std::sin((1 - t) * th) * a[i] + std::sin(t * th) * b[i]) / std::sin(th);
+    return quat_matrix(q);
+}
+
+struct AcornModel {
+    uint64_t hash = 0;
+    bool ready = false;
+    uint8_t drawing[6][16 * 16] = {};               // colour indices, from frame 0's top left
+    int top[6] = {}, bottom[6] = {}, left[6][16] = {}, right[6][16] = {};
+    bool row[6][16] = {};
+    float mid_x[6] = {}, mid_y[6] = {};
+    uint8_t nut[16 * 16] = {};
+    std::vector<V3> cap_at;
+    std::vector<uint8_t> cap_colour;
+    std::unordered_map<int, uint8_t> blocks;        // the cap's squares' colours
+};
+AcornModel g_acorn;
+
+// The ball's normal at drawing k's pixel (x, y), in the ball's own coordinates (false: outside).
+bool acorn_body(const AcornModel& m, int k, int x, int y, V3& body)
+{
+    const float dx = (x + 0.5f - m.mid_x[k]) / kAcornR, dy = (y + 0.5f - m.mid_y[k]) / kAcornR;
+    const float r2 = dx * dx + dy * dy;
+    if (r2 >= 1)
+        return false;
+    body = times_transposed(quat_matrix(kAcornTurn[k]), {dx, -dy, std::sqrt(1 - r2)});
+    return true;
+}
+
+const AcornModel* acorn_model(const Vdp& vdp, const uint8_t* rom, size_t rom_size, uint32_t anim, int frames,
+                              uint16_t tile_base)
+{
+    if (frames != 6)
+        return nullptr;
+    auto rw = [&](uint32_t a) { return a + 1 < rom_size ? (int)(rom[a] << 8 | rom[a + 1]) : 0; };
+    AcornModel m;
+    int x0 = 0, y0 = 0;
+    uint64_t h = 1469598103934665603ull;
+    for (int k = 0; k < 6; k++) {
+        const int offset = rw(anim + 2 + 2 * k);
+        const uint32_t map = anim + (offset & 0x7FFF);
+        const int pieces = map < rom_size && rom[map] < 0x80 ? rom[map] + 1 : 0;
+        if (!pieces || map + 6 + pieces * 5 > rom_size)
+            return nullptr;
+        for (int i = 0; i < pieces && i < 8; i++) {
+            const uint8_t* e = &rom[map + 6 + i * 5];
+            const int w = ((e[1] >> 2) & 3) + 1, hh = (e[1] & 3) + 1;
+            int qx = (int8_t)e[4];
+            const int qy = (int8_t)e[0];
+            uint16_t attr = (uint16_t)((e[2] << 8 | e[3]) + tile_base);
+            if (offset & 0x8000)
+                qx = -(qx + w * 8), attr ^= 0x0800;
+            if (k == 0 && i == 0)
+                x0 = qx, y0 = qy;
+            for (int py = 0; py < hh * 8; py++)
+                for (int px = 0; px < w * 8; px++) {
+                    const int X = qx - x0 + px, Y = qy - y0 + py;
+                    if (X < 0 || Y < 0 || X >= 16 || Y >= 16)
+                        continue;
+                    const int col = attr & 0x0800 ? w * 8 - 1 - px : px, rowp = attr & 0x1000 ? hh * 8 - 1 - py : py;
+                    const int tile = (attr & 0x7FF) + (col >> 3) * hh + (rowp >> 3);
+                    const uint8_t pair = vdp.vram[(tile * 32 + (rowp & 7) * 4 + ((col & 7) >> 1)) & 0xFFFF];
+                    const int c = col & 1 ? pair & 15 : pair >> 4;
+                    if (c)
+                        m.drawing[k][Y * 16 + X] = (uint8_t)c;
+                }
+        }
+        for (int i = 0; i < 256; i++)
+            h = (h ^ m.drawing[k][i]) * 1099511628211ull;
+    }
+    if (g_acorn.ready && g_acorn.hash == h)
+        return &g_acorn;
+    m.hash = h;
+    for (int k = 0; k < 6; k++) {
+        int x_lo = 16, x_hi = -1, y_lo = 16, y_hi = -1;
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++)
+                if (m.drawing[k][y * 16 + x]) {
+                    if (!m.row[k][y])
+                        m.left[k][y] = x, m.row[k][y] = true;
+                    m.right[k][y] = x + 1;
+                    x_lo = std::min(x_lo, x), x_hi = std::max(x_hi, x);
+                    y_lo = std::min(y_lo, y), y_hi = std::max(y_hi, y);
+                }
+        if (y_hi < 0)
+            return nullptr;                         // (not loaded yet)
+        for (int y = y_lo; y <= y_hi; y++)
+            if (!m.row[k][y])
+                return nullptr;                     // (not a whole acorn: other art in its tiles)
+        m.top[k] = y_lo, m.bottom[k] = y_hi + 1;
+        m.mid_x[k] = (x_lo + x_hi + 1) * 0.5f, m.mid_y[k] = (y_lo + y_hi + 1) * 0.5f;
+    }
+    const V3 cap_axis = {kAcornCap[0], kAcornCap[1], kAcornCap[2]};
+    // The cap's samples: drawings 4 and 6 (the cap face-on), not the nut's yellow highlight
+    // (colours 10 and 11: where the fit is off), not the rim.
+    for (int k : {3, 5})
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++) {
+                const int c = m.drawing[k][y * 16 + x];
+                V3 body;
+                const float dx = (x + 0.5f - m.mid_x[k]) / kAcornR, dy = (y + 0.5f - m.mid_y[k]) / kAcornR;
+                if (!c || c == 10 || c == 11 || dx * dx + dy * dy >= 0.85f * 0.85f || !acorn_body(m, k, x, y, body)
+                    || dot(body, cap_axis) <= kAcornCapCos)
+                    continue;
+                m.cap_at.push_back(body);
+                m.cap_colour.push_back((uint8_t)c);
+            }
+    // The nut's light: each screen pixel's most common nut colour over the drawings, gaps from
+    // the nearest voted pixel.
+    int votes[16 * 16][16] = {};
+    bool voted[16 * 16] = {};
+    for (int k = 0; k < 6; k++)
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++) {
+                const int c = m.drawing[k][y * 16 + x];
+                V3 body;
+                if (c && acorn_body(m, k, x, y, body) && dot(body, cap_axis) <= kAcornCapCos)
+                    votes[y * 16 + x][c]++, voted[y * 16 + x] = true;
+            }
+    for (int i = 0; i < 256; i++) {
+        int best = -1, at = i;
+        for (int j = 0; j < 256; j++) {
+            if (!voted[j])
+                continue;
+            const int d = (j % 16 - i % 16) * (j % 16 - i % 16) + (j / 16 - i / 16) * (j / 16 - i / 16);
+            if (best < 0 || d < best)
+                best = d, at = j;
+        }
+        int c = 6;
+        for (int v = 1, most = 0; v < 16; v++)
+            if (votes[at][v] > most)
+                most = votes[at][v], c = v;
+        m.nut[i] = (uint8_t)c;
+    }
+    if (m.cap_at.empty())
+        return nullptr;
+    m.ready = true;
+    g_acorn = std::move(m);
+    return &g_acorn;
+}
+
+// The cap's colour at `body` (the ball's coordinates): its square's, laid flat about the pole.
+uint8_t acorn_cap(AcornModel& m, V3 body)
+{
+    const V3 a = {kAcornCap[0], kAcornCap[1], kAcornCap[2]};
+    const V3 e1 = norm(cross(a, {0, 0, 1})), e2 = cross(a, e1);
+    const float th = std::acos(std::clamp(dot(body, a), -1.0f, 1.0f));
+    const float ps = std::atan2(dot(body, e2), dot(body, e1));
+    const int i = (int)std::floor(th * kAcornR * std::cos(ps)), j = (int)std::floor(th * kAcornR * std::sin(ps));
+    const int key = (i + 64) * 256 + (j + 64);
+    auto found = m.blocks.find(key);
+    if (found != m.blocks.end())
+        return found->second;
+    const float u = (i + 0.5f) / kAcornR, v = (j + 0.5f) / kAcornR, t = std::sqrt(u * u + v * v);
+    const V3 d = t > 0 ? std::cos(t) * a + std::sin(t) * ((u / t) * e1 + (v / t) * e2) : a;
+    size_t best = 0;
+    float most = -2;
+    for (size_t k = 0; k < m.cap_at.size(); k++)
+        if (dot(m.cap_at[k], d) > most)
+            most = dot(m.cap_at[k], d), best = k;
+    return m.blocks[key] = m.cap_colour[best];
+}
+
+// The acorn `pos` drawings on, as a look 4 texels a game pixel (16 x 16 game pixels from the
+// drawings' top left), `attr`'s priority and palette.
+Vdp::RotatedPicture acorn_look(const AcornModel& model, double pos, uint16_t attr)
+{
+    AcornModel& m = const_cast<AcornModel&>(model);
+    constexpr int kLook = 4;
+    Vdp::RotatedPicture pic;
+    pic.look = kLook;
+    pic.w = pic.h = 16 * kLook;
+    pic.pivot_x = pic.pivot_y = 8;
+    pic.words.assign((size_t)pic.w * pic.h, 0);
+    pos = std::fmod(std::fmod(pos, 6.0) + 6.0, 6.0);
+    const int k0 = (int)pos, k1 = (k0 + 1) % 6;
+    const float t = (float)(pos - k0);
+    const M3 turn = acorn_turn_at(pos);
+    const V3 cap_axis = {kAcornCap[0], kAcornCap[1], kAcornCap[2]};
+    auto span = [&](int k, float y, float& l, float& r) {   // (every row from top to bottom is drawn: acorn_model)
+        const int yi = std::clamp((int)y, m.top[k], m.bottom[k] - 1);
+        l = (float)m.left[k][yi], r = (float)m.right[k][yi];
+    };
+    const float top = m.top[k0] + (m.top[k1] - m.top[k0]) * t;
+    const float bottom = m.bottom[k0] + (m.bottom[k1] - m.bottom[k0]) * t;
+    for (int Y = 0; Y < pic.h; Y++) {
+        const float y = (Y + 0.5f) / kLook;
+        if (y < top || y >= bottom)
+            continue;
+        float l0, r0, l1, r1;
+        span(k0, y, l0, r0);
+        span(k1, y, l1, r1);
+        const float l = l0 + (l1 - l0) * t, r = r0 + (r1 - r0) * t;
+        for (int X = 0; X < pic.w; X++) {
+            const float x = (X + 0.5f) / kLook;
+            if (x < l || x >= r)
+                continue;
+            float dx = (x - (l + r) * 0.5f) / ((r - l) * 0.5f), dy = (y - (top + bottom) * 0.5f) / ((bottom - top) * 0.5f);
+            float r2 = dx * dx + dy * dy;
+            if (r2 >= 0.999f) {
+                const float f = std::sqrt(0.999f / r2);
+                dx *= f, dy *= f, r2 = 0.999f;
+            }
+            const V3 body = times_transposed(turn, {dx, -dy, std::sqrt(1 - r2)});
+            const int c = dot(body, cap_axis) > kAcornCapCos ? acorn_cap(m, body)
+                                                             : m.nut[std::min((int)y, 15) * 16 + std::min((int)x, 15)];
+            if (c)
+                pic.words[(size_t)Y * pic.w + X] = (uint32_t)(attr & 0xE000) | (uint32_t)c | 1u << 31;
+        }
+    }
+    return pic;
+}
+
+// Stage 5's boss leaning back onto its rings (OldOakTree $D9, anim $06) and getting up (anim
+// $08): the game shows the face, one drawing halfway (11 frames) and the rings (the roll's
+// first drawing); drawn tipping smoothly by how far back it is (s, 0 the face, 1 the rings):
+// the face squashed upward into the rows above the rings, each of its rows stretched across the
+// outline there; the rings as an ellipse below, s of the height, in front; the outline per row
+// blended from the game's three drawings (face to halfway at s 0.62, fitted, to the rings), so
+// the face's top rounds off as in the game's halfway drawing; the height from the face's rows
+// to the rings'. All from the game's drawings in VRAM (anim $06 frames 0-1, anim $00 frame 0;
+// all three are there at once), in a 32 x 36 canvas from (-16, -36) about the object.
+constexpr double kLeanMiddle = 0.62;                 // s of the game's halfway drawing (fitted)
+struct LeanModel {
+    uint64_t hash = 0;
+    bool ready = false;
+    uint8_t face[36 * 32] = {}, middle[36 * 32] = {}, rings[36 * 32] = {};
+    int top[3] = {};                                // each drawing's top row (canvas rows)
+    int left[3][36] = {}, right[3][36] = {};
+    bool row[3][36] = {};
+};
+LeanModel g_lean;
+
+// Frame k of `anim` into a canvas from (ox, oy) about the object, w x h (colour indices).
+bool compose_frame(const Vdp& vdp, const uint8_t* rom, size_t rom_size, uint32_t anim, int k, uint16_t tile_base,
+                   int ox, int oy, int w, int h, uint8_t* out)
+{
+    auto rw = [&](uint32_t a) { return a + 1 < rom_size ? (int)(rom[a] << 8 | rom[a + 1]) : 0; };
+    if (anim + 2 >= rom_size || k >= rom[anim])
+        return false;
+    const int offset = rw(anim + 2 + 2 * k);
+    const uint32_t map = anim + (offset & 0x7FFF);
+    const int pieces = map < rom_size && rom[map] < 0x80 ? rom[map] + 1 : 0;
+    if (!pieces || map + 6 + pieces * 5 > rom_size)
+        return false;
+    std::fill(out, out + w * h, (uint8_t)0);
+    for (int i = 0; i < pieces && i < 16; i++) {
+        const uint8_t* e = &rom[map + 6 + i * 5];
+        const int pw = ((e[1] >> 2) & 3) + 1, ph = (e[1] & 3) + 1;
+        int qx = (int8_t)e[4];
+        const int qy = (int8_t)e[0];
+        uint16_t attr = (uint16_t)((e[2] << 8 | e[3]) + tile_base);
+        if (offset & 0x8000)
+            qx = -(qx + pw * 8), attr ^= 0x0800;
+        for (int py = 0; py < ph * 8; py++)
+            for (int px = 0; px < pw * 8; px++) {
+                const int X = qx - ox + px, Y = qy - oy + py;
+                if (X < 0 || Y < 0 || X >= w || Y >= h)
+                    continue;
+                const int col = attr & 0x0800 ? pw * 8 - 1 - px : px, rowp = attr & 0x1000 ? ph * 8 - 1 - py : py;
+                const int tile = (attr & 0x7FF) + (col >> 3) * ph + (rowp >> 3);
+                const uint8_t pair = vdp.vram[(tile * 32 + (rowp & 7) * 4 + ((col & 7) >> 1)) & 0xFFFF];
+                const int c = col & 1 ? pair & 15 : pair >> 4;
+                if (c)
+                    out[Y * w + X] = (uint8_t)c;
+            }
+    }
+    return true;
+}
+
+const LeanModel* lean_model(const Vdp& vdp, const uint8_t* rom, size_t rom_size, uint32_t script, uint16_t tile_base)
+{
+    auto rw = [&](uint32_t a) { return a + 1 < rom_size ? (int)(rom[a] << 8 | rom[a + 1]) : 0; };
+    LeanModel m;
+    const uint32_t leaning = script + rw(script + 0x06), rolling = script + rw(script + 0x00);
+    if (!compose_frame(vdp, rom, rom_size, leaning, 0, tile_base, -16, -36, 32, 36, m.face)
+        || !compose_frame(vdp, rom, rom_size, leaning, 1, tile_base, -16, -36, 32, 36, m.middle)
+        || !compose_frame(vdp, rom, rom_size, rolling, 0, tile_base, -16, -36, 32, 36, m.rings))
+        return nullptr;
+    uint64_t h = 1469598103934665603ull;
+    for (const uint8_t* d : {m.face, m.middle, m.rings})
+        for (int i = 0; i < 36 * 32; i++)
+            h = (h ^ d[i]) * 1099511628211ull;
+    if (g_lean.ready && g_lean.hash == h)
+        return &g_lean;
+    m.hash = h;
+    const uint8_t* drawings[3] = {m.face, m.middle, m.rings};
+    for (int k = 0; k < 3; k++) {
+        m.top[k] = -1;
+        for (int y = 0; y < 36; y++)
+            for (int x = 0; x < 32; x++)
+                if (drawings[k][y * 32 + x]) {
+                    if (!m.row[k][y])
+                        m.left[k][y] = x, m.row[k][y] = true;
+                    m.right[k][y] = x + 1;
+                    if (m.top[k] < 0)
+                        m.top[k] = y;
+                }
+        if (m.top[k] < 0)
+            return nullptr;
+        for (int y = m.top[k]; y < 36; y++)
+            if (!m.row[k][y])
+                return nullptr;                     // (not the boss's drawings: other art there)
+    }
+    m.ready = true;
+    g_lean = m;
+    return &g_lean;
+}
+
+// The boss `s` of the way onto its back, as a look 3 texels a game pixel (32 x 36 game pixels
+// from (-16, -36); 3, not 4: rot_tex holds pictures up to 128 rows), `attr`'s priority and palette.
+Vdp::RotatedPicture lean_look(const LeanModel& m, double s, uint16_t attr)
+{
+    constexpr int kLook = 3;
+    Vdp::RotatedPicture pic;
+    pic.look = kLook;
+    pic.w = 32 * kLook, pic.h = 36 * kLook;
+    pic.pivot_x = 16, pic.pivot_y = 18;
+    pic.words.assign((size_t)pic.w * pic.h, 0);
+    s = std::clamp(s, 0.0, 1.0);
+    const float face_top = (float)m.top[0] - 36, rings_top = (float)m.top[2] - 36;   // (rows from the feet)
+    const float top = face_top + (rings_top - face_top) * (float)s;
+    const float height = -top, disc = height * (float)s, face = height - disc;
+    const int a = s <= kLeanMiddle ? 0 : 1, b = a + 1;
+    const float t = (float)(s <= kLeanMiddle ? s / kLeanMiddle : (s - kLeanMiddle) / (1 - kLeanMiddle));
+    auto ends = [&](int k, float f, float& l, float& r) {   // drawing k's row at height fraction f
+        const int y = std::clamp((int)(m.top[k] + f * (36 - m.top[k])), m.top[k], 35);
+        l = (float)m.left[k][y] - 16, r = (float)m.right[k][y] - 16;
+    };
+    for (int Y = 0; Y < pic.h; Y++) {
+        const float y = (Y + 0.5f) / kLook - 36;   // (game pixels above the feet: -36 to 0)
+        if (y < top)
+            continue;
+        const float f = (y - top) / height;
+        float la, ra, lb, rb;
+        ends(a, f, la, ra);
+        ends(b, f, lb, rb);
+        const float tl = la + (lb - la) * t, tr = ra + (rb - ra) * t;
+        for (int X = 0; X < pic.w; X++) {
+            const float x = (X + 0.5f) / kLook - 16;
+            int c = 0;
+            if (disc > 0.01f && y >= top + face) {      // the rings, in front
+                const float v = rings_top + (y - (top + face)) / disc * -rings_top;
+                const int vy = std::clamp((int)std::floor(v) + 36, 0, 35), vx = std::clamp((int)std::floor(x) + 16, 0, 31);
+                c = m.rings[vy * 32 + vx];
+            }
+            if (!c && x >= tl && x < tr && tr > tl) {    // the face, stretched across the outline
+                const float v = std::min(-1.0f, face_top + (y - top) / std::max(face, 0.01f) * -face_top);
+                const int vy = std::clamp((int)std::floor(v) + 36, 0, 35);
+                if (m.row[0][vy]) {
+                    const float fl = (float)m.left[0][vy] - 16, fr = (float)m.right[0][vy] - 16;
+                    const float u = fl + (x - tl) / (tr - tl) * (fr - fl);
+                    c = m.face[vy * 32 + std::clamp((int)std::floor(u) + 16, 0, 31)];
+                }
+            }
+            if (c)
+                pic.words[(size_t)Y * pic.w + X] = (uint32_t)(attr & 0xE000) | (uint32_t)c | 1u << 31;
+        }
+    }
+    return pic;
+}
+
 // How far a picture reaches from its turning point (its farthest corner), plus a pixel.
 int reach(const Vdp::RotatedPicture& pic)
 {
-    const float dx = std::max(pic.pivot_x, pic.w - pic.pivot_x), dy = std::max(pic.pivot_y, pic.h - pic.pivot_y);
+    const int look = std::max(pic.look, 1);         // (a look: its size in game pixels)
+    const float dx = std::max(pic.pivot_x, pic.w / look - pic.pivot_x), dy = std::max(pic.pivot_y, pic.h / look - pic.pivot_y);
     return (int)std::ceil(std::sqrt(dx * dx + dy * dy)) + 1;
 }
 
@@ -1367,9 +1801,39 @@ void update(Vdp& vdp, const FrameInterpolator& interp, const uint8_t* ram, const
             pic.words.swap(words);
         }
 
+        if (kind->acorn) {
+            // The 3D acorn, where its tumble is now: halfway through a drawing's hold it is
+            // that drawing's turn (so each drawing shows at the middle of the game's).
+            const AcornModel* model = acorn_model(vdp, rom, rom_size, anim, frames, o.tile_base);
+            if (!model)
+                continue;
+            const double at = o.anim_frame + (std::clamp(shows - 1 - o.anim_timer, 0, shows - 1) + 0.5) / shows - 0.5;
+            pic = acorn_look(*model, at, (uint16_t)(p[0].attr & 0xE000));
+        }
+
+        if (kind->lean) {
+            // How far back it is: 0 the face, 1 on its back (the rings, where the roll starts).
+            // Leaning back: the face (the game's own picture) until the halfway drawing, then
+            // all the way over that drawing's hold, reaching the rings as the roll begins.
+            // Getting up: from the rings back to the face over both drawings' holds.
+            const double step = std::clamp(shows - o.anim_timer, 1, shows) / (double)shows;   // (0-1 through a drawing's hold)
+            const double through = o.anim == 0x06 ? (o.anim_frame == 0 ? 0.0 : step) : (std::min<int>(o.anim_frame, 1) + step) / 2;
+            const double eased = 0.5 - 0.5 * std::cos(kPi * through);
+            const double s_back = o.anim == 0x06 ? eased : 1 - eased;
+            if (o.anim == 0x06 && o.anim_frame == 0)
+                continue;                           // (the face: as the game draws it)
+            const LeanModel* model = lean_model(vdp, rom, rom_size, script, o.tile_base);
+            if (!model)
+                continue;
+            pic = lean_look(*model, s_back, (uint16_t)(p[0].attr & 0xE000));
+            x0 = -16, y0 = -36;                     // (its look's top left from the object)
+        }
+
         State& s = g_states[o.key];
         const bool held = o.flags & 0x02;           // (ObjFlags bit 1: the animation held)
-        if (kind->roll_radius > 0) {
+        if (kind->acorn || kind->lean) {
+            s.shown = 0, r.rate = 0, s.seen = g_frame;   // (it turns in its look, not in the picture's plane)
+        } else if (kind->roll_radius > 0) {
             // A roll: the angle carries on with its travel across (clockwise moving right).
             const bool fresh = s.seen + 1 != g_frame;
             const int dx = fresh ? 0 : o.x - s.last_x;

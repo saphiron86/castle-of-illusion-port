@@ -13,7 +13,7 @@ Bindings g_bindings;
 
 namespace {
 
-constexpr Sint16 kStickThreshold = 13000;           // about 40% of full travel
+Sint16 g_stick_threshold = 13107;                   // 40% of full travel (set_stick_deadzone)
 constexpr Sint16 kTriggerThreshold = 10000;
 
 struct ActionInfo {
@@ -24,6 +24,7 @@ const ActionInfo kInfo[kActions] = {
     {"Up", "up"}, {"Down", "down"}, {"Left", "left"}, {"Right", "right"},
     {"B", "b"}, {"C", "c"}, {"A", "a"}, {"Start", "start"}, {"Co-op Bubble", "bubble"},
     {"Open Menu", "menu"}, {"Fast Forward", "fast_forward"}, {"Save", "save_state"}, {"Load", "load_state"},
+    {"Screenshot", "screenshot"}, {"Rewind", "rewind"},
 };
 
 struct Axis {
@@ -43,7 +44,7 @@ const Axis kAxes[kPadInputsEnd - kPadAxes] = {
 
 bool past(const Axis& a, int value)
 {
-    return value * a.sign > (a.axis >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? kTriggerThreshold : kStickThreshold);
+    return value * a.sign > (a.axis >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? kTriggerThreshold : g_stick_threshold);
 }
 
 // The fast forward button works only in the story scenes and the bubble only in play, so the
@@ -143,8 +144,11 @@ Bindings::Bindings()
         std::memcpy(player[Keyboard][p], keys[p], sizeof(keys[p]));
         std::memcpy(player[Pad][p], pads, sizeof(pads));
     }
-    const int port_keys[kPortActions] = {SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_F5, SDL_SCANCODE_F7};
-    const int port_pads[kPortActions] = {kPadNone, pad_button(SDL_GAMEPAD_BUTTON_NORTH), kPadNone, kPadNone};
+    const int port_keys[kPortActions] = {SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_F5, SDL_SCANCODE_F7,
+                                         SDL_SCANCODE_F12, SDL_SCANCODE_R};
+    const int port_pads[kPortActions] = {kPadNone, pad_button(SDL_GAMEPAD_BUTTON_NORTH), kPadNone, kPadNone,
+                                         pad_button(SDL_GAMEPAD_BUTTON_MISC1),    // Share (Create, Capture)
+                                         kPadLeftTrigger};
     std::memcpy(port[Keyboard], port_keys, sizeof(port_keys));
     std::memcpy(port[Pad], port_pads, sizeof(port_pads));
 }
@@ -169,7 +173,7 @@ bool reserved(Device device, int input)
     case SDL_SCANCODE_ESCAPE:
     case SDL_SCANCODE_F2: case SDL_SCANCODE_F3: case SDL_SCANCODE_F4:   // Quick Settings
     case SDL_SCANCODE_F9:                           // snapshots (Debug builds)
-    case SDL_SCANCODE_F11: case SDL_SCANCODE_F12:   // fullscreen, the CRT shader
+    case SDL_SCANCODE_F11:                          // fullscreen
     case SDL_SCANCODE_LALT: case SDL_SCANCODE_RALT: // the game gets no keys while one is held
     case SDL_SCANCODE_LGUI: case SDL_SCANCODE_RGUI:
         return true;
@@ -258,6 +262,7 @@ std::string pad_label(int input, SDL_Gamepad* pad)
     case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return "D-pad Down";
     case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return "D-pad Left";
     case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return "D-pad Right";
+    case SDL_GAMEPAD_BUTTON_MISC1: return "Share";
     default: break;
     }
     const char* name = SDL_GetGamepadStringForButton(button);
@@ -294,6 +299,12 @@ uint8_t keyboard_buttons(int player_index)
     return b;
 }
 
+void set_stick_deadzone(int percent)
+{
+    percent = percent < 10 ? 10 : percent > 90 ? 90 : percent;
+    g_stick_threshold = (Sint16)(32767 * percent / 100);
+}
+
 uint8_t pad_buttons(SDL_Gamepad* pad, int player_index)
 {
     uint8_t b = 0;
@@ -302,10 +313,10 @@ uint8_t pad_buttons(SDL_Gamepad* pad, int player_index)
             b |= (uint8_t)(1 << i);
     const Sint16 x = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
     const Sint16 y = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-    if (y < -kStickThreshold) b |= BTN_UP;
-    if (y > kStickThreshold) b |= BTN_DOWN;
-    if (x < -kStickThreshold) b |= BTN_LEFT;
-    if (x > kStickThreshold) b |= BTN_RIGHT;
+    if (y < -g_stick_threshold) b |= BTN_UP;
+    if (y > g_stick_threshold) b |= BTN_DOWN;
+    if (x < -g_stick_threshold) b |= BTN_LEFT;
+    if (x > g_stick_threshold) b |= BTN_RIGHT;
     return b;
 }
 

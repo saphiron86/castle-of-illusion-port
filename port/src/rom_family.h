@@ -16,6 +16,7 @@ struct RomSettings {
     bool widescreen = false, smooth_swing = false;
     Cheats cheats;
     bool coop = false;          // Player 2 has joined (co-op's patches)
+    bool time_attack = false;   // Time Attack's screens, a run or a replay (time_attack.asm's HUD)
 };
 
 // The image these settings make from the ROM as dumped. `report`: patches skipped go to stderr.

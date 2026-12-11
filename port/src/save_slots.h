@@ -32,6 +32,12 @@ struct Picture {
 };
 
 extern bool g_on;                                   // the setting (and not skipped for this run)
+// Rewind (rewind.h) is running past frames again: nothing is saved meanwhile.
+extern bool g_quiet;
+
+// Rewind was let go: when it went back before the stage the slot holds, the next stage start
+// saves even if it is that stage (the player reached it again, maybe with more).
+void rewound(Bus& bus);
 
 // Where the saves are kept (a folder, with its closing slash; empty: nowhere) and the hash of
 // the user's cartridge, which a save belongs to. Reads the slots.
@@ -59,5 +65,27 @@ unsigned picture_version(int slot);
 
 // Something to tell the player (a save that couldn't be written), once; or nullptr.
 const char* notice();
+
+// The screens' drawing, for Time Attack's own screens (time_attack.cpp), which run the same way:
+// text and boxes in the map save_slots.asm copies to the planes, Mickey on his swing as the cursor.
+namespace screen {
+constexpr int kScreen = 0xFF50;                     // byte: the screen shown (6 on: Time Attack's)
+constexpr int kCursorY = 0xFF54;                    // word: where Mickey starts on a screen set up
+constexpr int kRow = 0xF41E;                        // byte: the row Mickey is on, or going to
+constexpr int kMickey = 0xD400;                     // his object
+constexpr int kSwingLinks = 21;                     // the objects after his: the swing's chain (SaveLinks + 1)
+constexpr int kBoxColumn = 5, kBoxWidth = 34;
+constexpr int kGrey = 0x6000;                       // text that can't be chosen
+void clear(Bus& bus);                               // nothing on either plane
+// Text at a height in game pixels (a multiple of 4), from a column (of 40).
+void put(Bus& bus, int y, int column, const std::string& text, int attributes = 0);
+void put_centred(Bus& bus, int y, const std::string& text, int attributes = 0);
+void box(Bus& bus, int row, int height);            // rows of 8 pixels, kBoxWidth across
+void drawn(Bus& bus);                               // the map has changed: copied at the next frame
+// Mickey swings to a row, whose height (his feet) is `y`.
+void swing_to(Bus& bus, int row, int y);
+// Back to the New Game / Load Game / No Save / Time Attack screen, on `row`.
+void back_to_first(Bus& bus, int row);
+}  // namespace screen
 
 }  // namespace save_slots

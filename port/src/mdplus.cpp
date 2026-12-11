@@ -16,6 +16,8 @@
 
 #include "mdplus.h"
 
+#include "surround.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -26,6 +28,8 @@ namespace {
 
 constexpr int kRate = 44100;
 constexpr int kFramesPerSector = 588;
+// The packs' tracks are mastered about 7 dB louder than the game's own music: turned down to match.
+constexpr int kLevel = 128;                 // in 256ths
 
 }  // namespace
 
@@ -179,11 +183,11 @@ void MdPlus::stop()
     paused = false;
 }
 
-void MdPlus::feed(SDL_AudioStream* stream)
+void MdPlus::feed(SDL_AudioStream* stream, Surround* surround)
 {
     if (!stream || !file || paused)
         return;
-    const int wanted = kRate / 4 * 4;               // keep a quarter of a second queued
+    const int wanted = kRate / 4 * (surround ? surround->channels() * 2 : 4);   // keep a quarter of a second queued
     int16_t buffer[2048 * 2];
     while (file && !paused && SDL_GetAudioStreamQueued(stream) < wanted) {
         if (position >= data_frames) {
@@ -209,7 +213,21 @@ void MdPlus::feed(SDL_AudioStream* stream)
                 fade_frames = 0;
             }
         }
-        SDL_PutAudioStreamData(stream, buffer, (int)(got * 4));
+        for (size_t i = 0; i < got * 2; i++)
+            buffer[i] = (int16_t)(buffer[i] * kLevel / 256);
+        if (surround) {
+            static std::vector<float> parts;
+            static std::vector<int16_t> mixed;
+            parts.assign(got * Surround::kParts, 0.0f);
+            for (size_t i = 0; i < got; i++)
+                for (int c = 0; c < 2; c++)
+                    parts[i * Surround::kParts + c] = buffer[i * 2 + c];
+            mixed.clear();
+            surround->mix(parts.data(), nullptr, got, mixed);
+            SDL_PutAudioStreamData(stream, mixed.data(), (int)(mixed.size() * 2));
+        } else {
+            SDL_PutAudioStreamData(stream, buffer, (int)(got * 4));
+        }
         position += got;
     }
 }

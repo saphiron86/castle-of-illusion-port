@@ -6,7 +6,7 @@
 ;
 ; At its own address between Hardcore's and co-op's (included by boss_rush.asm).
 ;
-; RAM (unused by the game; $FFFF40-$FFFF5F are cleared with a new game):
+; RAM (unused by the game; $FFFF40-$FFFF5F are cleared with a new game; 6 on: Time Attack's screens):
 ;   $FFFFFF2B  byte  the game being played saves in this slot (1-3; 0: in none)
 ;   $FFFFFF2C  long  its id
 ;   $FFFFFF50  byte  the screen: 0 none, 1-4 the port's, 5 the game's options screen
@@ -40,6 +40,12 @@ SaveOptions:
 	jmp	($009E9E).l
 .setup:
 	move.w	($FFFFFF08).w,(VDP_Ctrl).l	; display off
+	cmpi.b	#6,(SaveScreen).w	; Time Attack's screens (6 on) may come from level play:
+	bcs.s	.fromTitle		; whole-screen scrolling and no window (the HUD's)
+	move.w	#$8B00,(VDP_Ctrl).l
+	move.w	#$9100,(VDP_Ctrl).l
+	move.w	#$9200,(VDP_Ctrl).l
+.fromTitle:
 	jsr	(ClearObjects).l
 	jsr	(ClearVRAM).l
 	lea	($068D04).l,a1
@@ -57,6 +63,12 @@ SaveOptions:
 	move.l	(a2)+,(a1)+
 	dbra	d0,.grey
 	move.b	#1,(PaletteDirty).w
+	move.l	#$40200000,(VDP_Ctrl).l	; < and > in tiles 1 and 2 (the font has none)
+	lea	SaveArrows(pc),a2
+	moveq	#15,d0
+.arrows:
+	move.l	(a2)+,(VDP_Data).l
+	dbra	d0,.arrows
 	move.w	#$C4,($FFFFD400).w	; Mickey on the swing
 	move.b	#1,(SaveDirty).w
 	jsr	($0095CA).l		; no buttons held
@@ -67,6 +79,10 @@ SaveOptions:
 
 SaveGreys:
 	dc.w	$000,$666,$666,$444,$222,$222,$444,$444,$444,$222,$444,$666,$444,$222,$222,$000
+
+SaveArrows:				; the font's colours: 2 face, 4 shade, F around
+	dc.l	$FFFF22FF,$FFF224FF,$FF224FFF,$F224FFFF,$FF224FFF,$FFF224FF,$FFFF224F,$FFFFF44F
+	dc.l	$FF22FFFF,$FF224FFF,$FFF224FF,$FFFF224F,$FFF224FF,$FF224FFF,$F224FFFF,$FF44FFFF
 
 ; GameState_0A ($009F38), the options screen's frame: ours, or its own.
 SaveFrame:

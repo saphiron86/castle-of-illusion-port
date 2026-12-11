@@ -125,10 +125,10 @@ int16_t Psg::sample_clean(double steps)
         history[head] = (float)tick();
         head = (head + 1) % kHistory;
     }
-    return (int16_t)std::clamp((int)std::lround(clean_output()), -32768, 32767);
+    return (int16_t)std::clamp((int)std::lround(clean_output(history)), -32768, 32767);
 }
 
-float Psg::clean_output() const
+float Psg::clean_output(const float* ticks) const
 {
     static const CleanFilter filter;
     // The output sample sits `phase` of a tick after the newest tick, and the filter is
@@ -136,7 +136,7 @@ float Psg::clean_output() const
     const float* w = filter.w[std::min((int)(phase * kPhases), kPhases - 1)];
     float sum = 0;
     for (int j = 0; j < kHistory; j++)
-        sum += w[j] * history[(head + j) % kHistory];
+        sum += w[j] * ticks[(head + j) % kHistory];
     return sum;
 }
 
@@ -161,7 +161,35 @@ double Psg::sample_gains(double steps, const float gain[4], bool clean)
             head = (head + 1) % kHistory;
         }
     }
-    return clean ? clean_output() : sum / ticks;
+    return clean ? clean_output(history) : sum / ticks;
+}
+
+void Psg::sample_split(double steps, const bool effect[4], bool clean, double& music, double& effects)
+{
+    phase += steps;
+    int ticks = (int)phase;
+    phase -= ticks;
+    if (!clean)
+        ticks = std::max(ticks, 1);                 // (as sample)
+    double all = 0, theirs = 0;
+    for (int t = 0; t < ticks; t++) {
+        const int32_t sum = tick();
+        int32_t part = 0;
+        for (int ch = 0; ch < 4; ch++)
+            if (effect[ch]) {
+                const bool high = ch < 3 ? output[ch] : (lfsr & 1) != 0;
+                part += high ? kLevels[volume[ch]] : -kLevels[volume[ch]];
+            }
+        all += sum;
+        theirs += part;
+        if (clean) {
+            history[head] = (float)sum;
+            effect_history[head] = (float)part;
+            head = (head + 1) % kHistory;
+        }
+    }
+    effects = clean ? clean_output(effect_history) : theirs / ticks;
+    music = (clean ? clean_output(history) : all / ticks) - effects;
 }
 
 void Psg::save_state(StateWriter& w) const

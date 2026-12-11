@@ -138,6 +138,7 @@ set(PORT_SOURCES
     src/bindings.cpp
     src/bus.cpp
     src/cheats.cpp
+    src/color_vision.cpp
     src/controls_menu.cpp
     src/interp.cpp
     src/smooth_animation.cpp
@@ -149,7 +150,12 @@ set(PORT_SOURCES
     src/menu.cpp
     src/patches.cpp
     src/rom_family.cpp
+    src/rumble.cpp
+    src/achievements.cpp
     src/save_slots.cpp
+    src/time_attack.cpp
+    src/rewind.cpp
+    src/screenshot.cpp
     src/settings.cpp
     src/smooth_scroll.cpp
     src/smooth_swing.cpp
@@ -159,12 +165,14 @@ set(PORT_SOURCES
     src/crash_log.cpp
     src/psg.cpp
     src/sound.cpp
+    src/effect_voices.cpp
+    src/surround.cpp
     src/touch.cpp
     src/tv_remote.cpp
     src/update_check.cpp
     src/vdp.cpp)
 if(ANDROID)
-    add_library(coi SHARED ${PORT_SOURCES} src/android_mdplus.cpp src/android_pacing.cpp src/android_rom.cpp)
+    add_library(coi SHARED ${PORT_SOURCES} src/android_audio.cpp src/android_mdplus.cpp src/android_pacing.cpp src/android_rom.cpp)
     set_target_properties(coi PROPERTIES OUTPUT_NAME main)
     # Swappy, the Android Games SDK's frame pacing (a Gradle dependency, through Prefab).
     find_package(games-frame-pacing REQUIRED CONFIG)
@@ -186,7 +194,7 @@ if(COI_TIMING_LOG)
 endif()
 # The version the update check compares with GitHub's newest release (keep it in step with
 # versionName in android/app/build.gradle).
-target_compile_definitions(coi PRIVATE COI_VERSION="0.8.0-beta")
+target_compile_definitions(coi PRIVATE COI_VERSION="0.9.0-beta")
 if(WIN32)
     target_link_libraries(coi PRIVATE winhttp)
     target_link_options(coi PRIVATE $<$<CONFIG:Release>:/MAP>)      # coi.map: to read crash reports with

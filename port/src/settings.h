@@ -9,7 +9,8 @@
 #include "display.h"
 
 // The settings Quick Settings switches together: widescreen, the graphics enhancements and
-// the sound enhancements (Enhancements > Audio, but MD+), and Save Slots.
+// the sound enhancements (Enhancements > Audio, but MD+), Save Slots, Rewind and Easy Bounce
+// Attack.
 struct Look {
     bool widescreen = true;
     bool smooth_swing = true;
@@ -26,8 +27,12 @@ struct Look {
     bool clear_fm = true;
     bool clean_psg = true;
     bool low_pass = false;
+    bool extra_channels = true;
+    bool surround = true;
     bool stage4_storm = true;
     bool save_slots = true;
+    bool rewind = true;
+    bool easy_bounce = false;
     bool operator==(const Look& o) const;
     bool operator!=(const Look& o) const { return !(*this == o); }
 };
@@ -61,13 +66,17 @@ struct Settings {
     int master_volume = 100;
     int music_volume = 100;     // the game's music and the MD+ soundtrack
     int effects_volume = 100;   // the game's sound effects and stage 4's thunder
+    int rumble = 70;            // Game > Rumble Intensity, in percent: 0 = off (rumble.h)
+    int stick_deadzone = 40;    // Game > Stick Deadzone: how far a stick goes before it counts, in percent (bindings.h)
     // Game > Controls... > Touch (touch.h's TouchLook). The bindings are bindings.h's g_bindings,
     // saved with these.
     int touch_size = 100;       // percent
     int touch_opacity = 100;    // percent
     int touch_in = 0, touch_up = 0;     // hundredths of the screen's height
+    int touch_rewind_corner = 0;        // the Rewind button's corner (TouchLook::rewind_corner)
     bool vsync = true;
     bool show_fps = false;
+    int menu_size = 0;          // Video > Menu Size: 0 Auto (bigger on 4K), else percent (menu.cpp)
     bool show_coordinates = false;  // Debug > Show Coordinates
     bool check_for_updates = true;  // Game > Check for Updates (GitHub's releases, at start-up)
     bool interpolate = false;
@@ -78,10 +87,17 @@ struct Settings {
     bool mdplus = true;             // play an MD+ soundtrack pack when one is in mdplus/
     bool clear_fm = true;           // Enhancements > Audio > Clear FM: no ladder effect (sound.h)
     bool clean_psg = true;          // Enhancements > Audio > Clean PSG: band-limited PSG (psg.h)
+    bool extra_channels = true;     // Enhancements > Audio > Extra Sound Channels (effect_voices.h)
+    bool surround = true;           // Enhancements > Audio > Surround: Auto (surround.h)
+    int surround_lfe = 80;          // Surround's LFE low-pass, in Hz: 80 or 120
+    int color_vision = 0;           // Video > Color Vision Deficiency: 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia (color_vision.h)
+    int color_vision_strength = 100; // its strength, percent: 25, 50, 75 or 100
     bool low_pass = false;          // Enhancements > Audio > Model 1 Low-Pass
     bool texture_packs = true;      // Graphics > Texture Packs: draw with a pack from texture_packs/
     std::string texture_pack;       // the pack chosen (its folder's name; empty: the first found)
     int save_slot = 1;              // Game > Save Slot: the save state slot Save and Load use (1-5)
+    bool rewind = true;             // Enhancements > Gameplay > Rewind: hold R / Left Trigger (rewind.h)
+    int rewind_seconds = 60;        // Enhancements > Gameplay > Rewind Length: 30, 60 or 120
     bool save_slots = true;         // Game > Save Slots: the New / Load Game screens, saving by itself (save_slots.h)
     bool tv_remote_help_shown = false;  // the TV remote's first-time notice has been shown (tv_remote.h)
     CrtSettings crt;

@@ -33,7 +33,6 @@ bool read_keys_bubble(int layout)
 
 namespace {
 
-constexpr Uint64 kContinueMs = 2000;                // Start held this long, out of tries: continue
 constexpr Uint64 kQuitShowMs = 1000;                // Start held this long: "Hold Start to quit"
 constexpr Uint64 kQuitMs = 5000;                    // ... and this long: Player 2 drops out
 constexpr Uint64 kFadeMs = 500;
@@ -144,40 +143,29 @@ void CoopInput::update(const std::vector<SDL_Gamepad*>& pads, bool keyboard_free
         p2_buttons = 0;                             // leaving: the game brings Player 1 back first
         p2_bubble = false;
     } else if (joined) {
-        // Player 1 out of tries: their Start held 2 seconds continues, and doesn't pause;
-        // Player 2's pauses instead.
+        // Player 1 out of tries: a press of their Start continues, and doesn't pause; Player 2's
+        // pauses instead. (A press: Start held from before running out doesn't count.)
+        const bool p1_start = p1 & BTN_START;
         if (p1_out) {
-            const bool start = p1 & BTN_START;
             p1 &= (uint8_t)~BTN_START;
-            if (!start)
-                p1_start_since = 0;
-            else if (!p1_start_since)
-                p1_start_since = now;
-            else if (now - p1_start_since >= kContinueMs) {
+            if (p1_start && !p1_start_down)
                 p1_continue = true;
-                p1_start_since = 0;
-            }
-        } else
-            p1_start_since = 0;
+        }
+        p1_start_down = p1_start;
         // Player 2's Start never pauses (but for that); held 5 seconds it drops them out, or
-        // out of tries, held 2 seconds it continues.
+        // out of tries, a press continues.
         const bool start = p2_buttons & BTN_START;
         p2_buttons &= (uint8_t)~BTN_START;
         if (p1_out)
             p2_start_to_game = start;
+        const bool p2_pressed = start && !p2_continue_down;
+        p2_continue_down = start;
         if (p2_out) {
-            if (!start)
-                p2_continue_since = 0;
-            else if (!p2_continue_since)
-                p2_continue_since = now;
-            else if (now - p2_continue_since >= kContinueMs) {
+            if (p2_pressed)
                 p2_continue = true;
-                p2_continue_since = 0;
-            }
             start_down_since = 0;
             p2_start_was_down = start;
         } else {
-            p2_continue_since = 0;
             if (start && !p2_start_was_down)
                 start_down_since = now;
             if (!start && start_down_since) {
@@ -197,11 +185,11 @@ void CoopInput::update(const std::vector<SDL_Gamepad*>& pads, bool keyboard_free
 
     // Out of tries: how to continue (Player 1 top left, Player 2 top right).
     if (joined && !leave_pending && p1_out)
-        menu_status_left("Player 1, hold Start to continue", 1.0f);
+        menu_status_left("Player 1, press Start to continue", 1.0f);
     // The top right corner: how to continue, how to quit while Start is held, else how to
     // join while a second controller is there for Player 2.
     if (joined && !leave_pending && p2_out)
-        menu_status("Player 2, hold Start to continue", 1.0f);
+        menu_status("Player 2, press Start to continue", 1.0f);
     else if (joined && start_down_since && now - start_down_since >= kQuitShowMs)
         menu_status("Hold Start to quit", 1.0f);
     else if (joined && now < quit_shown_until)
@@ -282,10 +270,17 @@ void CoopInput::pad_removed(SDL_JoystickID id)
     }
 }
 
-void CoopZoom::step(const uint8_t* ram, bool active, const Frame& frame)
+void CoopZoom::step(const uint8_t* ram, bool active, const Frame& frame, bool usual)
 {
     if (frame.width != f.width || frame.rows != f.rows || frame.play_lines != f.play_lines)
         prev.width = 0;                             // (no easing from another frame's shape)
+    if (usual && (zoom != 1.0f || zoom_speed != 0.0f)) {
+        // Stage 8's flip turns the whole screen upside down about its middle: shown as it
+        // is. Held zoomed in and easing out meanwhile, it showed only a part of the screen
+        // turning, off its middle (the user's "looks different and wrong").
+        zoom = 1.0f, zoom_speed = 0.0f;
+        prev.width = 0;
+    }
     else if (frame.view_top != f.view_top) {        // the rows above the view changed: the picture
         const float moved = (float)(frame.view_top - f.view_top);   // moved down that much in the
         cy += moved, cur.top += moved, prev.top += moved;            // frame, and the crop with it

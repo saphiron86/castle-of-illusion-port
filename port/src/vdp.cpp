@@ -1,4 +1,5 @@
 #include "vdp.h"
+#include "color_vision.h"
 
 // Co-op's recolour (Vdp::recolor_tile): a colour with its red and blue swapped.
 static inline uint32_t swap_red_blue(uint32_t c)
@@ -247,9 +248,9 @@ uint32_t Vdp::color(int index) const
 {
     uint16_t c = cram[index & 63];
     if (palette && palette->source[index & 63] == c)
-        return palette->rgb[index & 63];
+        return color_vision::shown(palette->rgb[index & 63]);
     auto scale = [](int v) { return (uint32_t)(v * 255 / 7); };
-    return 0xFF000000 | scale((c >> 1) & 7) << 16 | scale((c >> 5) & 7) << 8 | scale((c >> 9) & 7);
+    return color_vision::shown(0xFF000000 | scale((c >> 1) & 7) << 16 | scale((c >> 5) & 7) << 8 | scale((c >> 9) & 7));
 }
 
 // Returns the palette index (0 = transparent) of a plane pixel at plane

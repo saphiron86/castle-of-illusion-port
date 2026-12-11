@@ -51,7 +51,10 @@ void apply(PaletteOverride& pal, double back);
 // there is nothing to draw.
 bool picture(Picture& out, double back);
 // Adds the thunder to a frame's sound (interleaved stereo).
-void mix(std::vector<int16_t>& audio, int sample_rate, float gain);
+// `apart`: also the thunder alone (Surround); left empty when there is none.
+void mix(std::vector<int16_t>& audio, int sample_rate, float gain, std::vector<float>* apart = nullptr);
+// A thunderclap that started since this was last asked: its loudness (0.55-1), or 0 (rumble.cpp).
+float take_clap();
 // The splashes' size (--storm-splash): 0.25 by default.
 void set_splash_scale(float scale);
 // Restarts everything (a reset, or the setting switched off).

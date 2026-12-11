@@ -74,6 +74,7 @@ const Entry kEntries[] = {
     entry("stage4_storm", FIELD(stage4_storm)),
     entry("vsync", FIELD(vsync)),
     entry("show_fps", FIELD(show_fps)),
+    entry("menu_size", FIELD(menu_size)),
     entry("show_coordinates", FIELD(show_coordinates)),
     entry("check_for_updates", FIELD(check_for_updates)),
     entry("high_refresh_interpolation", FIELD(interpolate)),
@@ -84,13 +85,23 @@ const Entry kEntries[] = {
     entry("clear_fm", FIELD(clear_fm)),
     entry("clean_psg", FIELD(clean_psg)),
     entry("model1_low_pass", FIELD(low_pass)),
+    entry("extra_sound_channels", FIELD(extra_channels)),
+    entry("surround", FIELD(surround)),
+    entry("rewind", FIELD(rewind)),
+    entry("rewind_seconds", FIELD(rewind_seconds)),
+    entry("surround_lfe", FIELD(surround_lfe)),
+    entry("color_vision", FIELD(color_vision)),
+    entry("color_vision_strength", FIELD(color_vision_strength)),
     entry("master_volume", FIELD(master_volume)),
     entry("music_volume", FIELD(music_volume)),
     entry("effects_volume", FIELD(effects_volume)),
+    entry("rumble_intensity", FIELD(rumble)),
+    entry("stick_deadzone", FIELD(stick_deadzone)),
     entry("touch_size", FIELD(touch_size)),
     entry("touch_opacity", FIELD(touch_opacity)),
     entry("touch_in", FIELD(touch_in)),
     entry("touch_up", FIELD(touch_up)),
+    entry("touch_rewind_corner", FIELD(touch_rewind_corner)),
     entry("texture_packs", FIELD(texture_packs)),
     entry("texture_pack", FIELD(texture_pack)),
     entry("save_slot", FIELD(save_slot)),
@@ -132,18 +143,18 @@ const Entry kEntries[] = {
     entry("custom_clear_fm", FIELD(custom.clear_fm)),
     entry("custom_clean_psg", FIELD(custom.clean_psg)),
     entry("custom_model1_low_pass", FIELD(custom.low_pass)),
+    entry("custom_extra_sound_channels", FIELD(custom.extra_channels)),
+    entry("custom_surround", FIELD(custom.surround)),
     entry("custom_stage4_storm", FIELD(custom.stage4_storm)),
     entry("custom_save_slots", FIELD(custom.save_slots)),
+    entry("custom_rewind", FIELD(custom.rewind)),
+    entry("custom_easy_bounce_attack", FIELD(custom.easy_bounce)),
 };
 
 std::string settings_path()
 {
-    char* dir = SDL_GetPrefPath("CastleOfIllusion", "Port");   // created if missing
-    if (!dir)
-        return "";
-    std::string path = std::string(dir) + "settings.ini";
-    SDL_free(dir);
-    return path;
+    const std::string dir = settings_folder();
+    return dir.empty() ? "" : dir + "settings.ini";
 }
 
 std::string trim(const std::string& s)
@@ -160,14 +171,17 @@ bool Look::operator==(const Look& o) const
         && clean_rock_edges == o.clean_rock_edges && smooth_fades == o.smooth_fades && smooth_water == o.smooth_water
         && smooth_glass == o.smooth_glass
         && remove_sprite_limit == o.remove_sprite_limit && smooth_animation == o.smooth_animation && hqx == o.hqx && scanlines == o.scanlines && crt == o.crt
-        && clear_fm == o.clear_fm && clean_psg == o.clean_psg && low_pass == o.low_pass && stage4_storm == o.stage4_storm
-        && save_slots == o.save_slots;
+        && clear_fm == o.clear_fm && clean_psg == o.clean_psg && low_pass == o.low_pass && extra_channels == o.extra_channels && surround == o.surround && stage4_storm == o.stage4_storm
+        && save_slots == o.save_slots && rewind == o.rewind && easy_bounce == o.easy_bounce;
 }
 
 Look quick_look(Quick quick)
 {
-    if (quick == Quick::Vanilla)
-        return {false, false, false, false, false, false, false, false, false, 1, 0, false, false, false, false, false, false};
+    if (quick == Quick::Vanilla) {                  // everything off, but Model 1 Low-Pass: the original's sound
+        Look look{false, false, false, false, false, false, false, false, false, 1, 0, false, false, false, false, false, false, false, false, false, false};
+        look.low_pass = true;
+        return look;
+    }
     return look_of(Settings{});                     // Enhanced: the defaults
 }
 
@@ -175,7 +189,7 @@ Look look_of(const Settings& s)
 {
     return {s.widescreen, s.smooth_swing, s.smooth_scroll, s.clean_rock_edges, s.smooth_fades, s.smooth_water, s.smooth_glass,
             s.remove_sprite_limit, s.smooth_animation, s.hqx, s.scanlines, s.crt.enabled, s.clear_fm, s.clean_psg, s.low_pass,
-            s.stage4_storm, s.save_slots};
+            s.extra_channels, s.surround, s.stage4_storm, s.save_slots, s.rewind, s.easy_bounce};
 }
 
 void set_look(Settings& s, const Look& look)
@@ -195,13 +209,25 @@ void set_look(Settings& s, const Look& look)
     s.clear_fm = look.clear_fm;
     s.clean_psg = look.clean_psg;
     s.low_pass = look.low_pass;
+    s.extra_channels = look.extra_channels;
+    s.surround = look.surround;
     s.stage4_storm = look.stage4_storm;
     s.save_slots = look.save_slots;
+    s.rewind = look.rewind;
+    s.easy_bounce = look.easy_bounce;
 }
 
 std::string settings_folder()
 {
-    char* dir = SDL_GetPrefPath("CastleOfIllusion", "Port");
+    // COI_SETTINGS_DIR (testing): another folder in its place, so a test run in a window
+    // leaves the player's settings, saves and screenshots alone. It must exist.
+    if (const char* test = SDL_getenv("COI_SETTINGS_DIR"); test && *test) {
+        std::string path = test;
+        if (path.back() != '/' && path.back() != '\\')
+            path += '/';
+        return path;
+    }
+    char* dir = SDL_GetPrefPath("CastleOfIllusion", "Port");   // created if missing
     if (!dir)
         return "";
     std::string path = dir;
