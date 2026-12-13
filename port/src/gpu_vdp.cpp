@@ -680,14 +680,16 @@ int clean_edge(int a, int base, int x, int y, int width_cells, int height_cells,
 uint overlay_at(int ox, int rows, out bool priority)
 {
     priority = false;
+    int at_o = 287;                                 // (stepped along, as the sprites' at_s)
     for (int k = 0; k < rows; k++) {
-        int rel = ox - int(L(290 + 3 * k));
+        at_o += 3;
+        int rel = ox - int(L(at_o));
         if (rel < 0)
             continue;
         int x = rel / scale;
-        uint wp = L(292 + 3 * k);
+        uint wp = L(at_o + 2);
         if (x < int(wp & 0xFFFFu)) {
-            uint at = L(291 + 3 * k) + uint(x);
+            uint at = L(at_o + 1) + uint(x);
             uint c = texelFetch(overlay_px, ivec2(int(at & 1023u), int(at >> 10)), 0).r;
             if (c != 0u) {
                 priority = (wp >> 16) != 0u;
@@ -1377,8 +1379,12 @@ void main()
     int s = 0;
     bool pri_s = false, s_on_b = false;
     int count = front ? 0 : int(L(56) & 255u);
+    // (The column stepped along, not 57 + 2 * i: in that form a Pixel 9's compiler, Mali-G715
+    // driver r54p3, made one read of the two words, and every sprite lay off the right edge.)
+    int at_s = 55;
     for (int i = 0; i < count; i++) {
-        uint e = L(57 + 2 * i);
+        at_s += 2;
+        uint e = L(at_s);
         int cells_w, cells_h, cx, attr, row, sxs, sys;
         int direct = -1;                        // (a look's colour index; -1: from the tile)
 #ifndef LEAN
@@ -1389,7 +1395,7 @@ void main()
 #endif
             int k = int(e & 7u);
             float cy = float(int((e >> 8) & 0xFFFFu) - 32768) / 16.0;
-            float cxt = float(int(L(58 + 2 * i))) / 16.0;
+            float cxt = float(int(L(at_s + 1))) / 16.0;
             float px = (float(ox) + 0.5 - cxt) / float(scale);
             float py = float(line) + (float(sub_y) + 0.5) / float(vscale) - cy;
             vec4 rot = turn_rot[k];                 // (cosine, sine, turning point)
@@ -1431,7 +1437,7 @@ void main()
 #endif
             cells_w = int((e >> 24) & 3u) + 1;
             cells_h = int((e >> 26) & 3u) + 1;
-            int first = int(L(58 + 2 * i));
+            int first = int(L(at_s + 1));
             if (ox < first)
                 continue;
             cx = (ox - first) / scale;
@@ -2107,29 +2113,17 @@ bool start_helper()
 gpu_shader::State g_state = gpu_shader::State::None;
 int g_animation_scale = 4;                          // gpu_shader::animation_scale
 
-// Smooth Animation's scale for this GPU (`renderer`: its GL_RENDERER). On Android, 4 for an
-// Adreno 660 or later (a OnePlus 9's; 7xx and 8xx are newer) and Mali's G710 and later and
-// Immortalis; 2 for the rest (older Adreno, older Mali, PowerVR, the Shield's Tegra X1).
+// Smooth Animation's scale: 2 on Android, 4 on a PC. Plain pictures at 4x cost even good phones
+// too much in stage 26: a OnePlus 9 (Adreno 660) took 11 ms a picture when warm and missed
+// frames, a Pixel 9 (Mali-G715) up to 13.6, and 5.2 at 2x.
 // COI_ANIMATION_SCALE (2 or 4) chooses it, for testing.
-int choose_animation_scale(const char* renderer)
+int choose_animation_scale()
 {
     if (const char* forced = SDL_getenv("COI_ANIMATION_SCALE"))
         return std::atoi(forced) == 2 ? 2 : 4;
 #ifdef __ANDROID__
-    const std::string r = renderer ? renderer : "";
-    if (const size_t at = r.find("Adreno"); at != std::string::npos) {
-        const size_t digits = r.find_first_of("0123456789", at);
-        return digits != std::string::npos && std::atoi(r.c_str() + digits) >= 660 ? 4 : 2;
-    }
-    if (r.find("Immortalis") != std::string::npos)
-        return 4;
-    if (const size_t at = r.find("Mali-G"); at != std::string::npos) {
-        const int model = std::atoi(r.c_str() + at + 6);   // (G710, G715, G720, G925 ...: 4; G610 and older: 2)
-        return model >= 710 ? 4 : 2;
-    }
     return 2;
 #else
-    (void)renderer;
     return 4;
 #endif
 }
@@ -2211,7 +2205,7 @@ State start(bool background)
     glGetIntegerv(GL_MAX_DRAW_BUFFERS, &draw_buffers);
     glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &attachments);
     g_layers7 = draw_buffers >= GpuVdp::kLayerCount && attachments >= GpuVdp::kLayerCount;
-    g_animation_scale = choose_animation_scale(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    g_animation_scale = choose_animation_scale();
     SDL_Log("gpu-vdp: Smooth Animation drawn at %dx", g_animation_scale);
     for (int v = 0; v < kVariantCount; v++)
         g_key[v] = program_key(v);

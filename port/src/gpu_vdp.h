@@ -44,10 +44,8 @@ enum Feature : unsigned {
 // the smaller ones lack, an art pack's say: the full one). Older drivers (the Razer Phone 2's
 // Adreno 630) run a long program far slower even where most of it is skipped.
 unsigned program_for(unsigned features);
-// The scale Smooth Animation draws its pictures at (without an art pack): 4, or 2 on Android
-// GPUs older or weaker than a OnePlus 9's Adreno 660 (the Razer Phone 2's Adreno 630 draws
-// stage 26 at 4x in 19 ms a picture), whose phones' smaller screens show little of the
-// difference. From the GPU's name, once started.
+// The scale Smooth Animation draws its pictures at (without an art pack): 4, or 2 on Android,
+// where speed matters more and the smaller screens show little of the difference. Once started.
 int animation_scale();
 // While Building: the seconds since it began, and those it is expected to take (the last
 // build's on this device, or a guess before any).

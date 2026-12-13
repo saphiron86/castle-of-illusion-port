@@ -761,6 +761,10 @@ GLuint compile(GLenum type, const char* text)
         code.replace(0, desktop.size(), "#version 300 es\nprecision highp float;\nprecision highp int;\n"
                                         "precision highp sampler2D;");
 #endif
+    // hqx's "#pragma parameter" lines are for libretro's menus, and their quoted names aren't
+    // GLSL: Mali's compiler refuses them. Blanked (not removed: errors keep their line numbers).
+    for (size_t at = code.find("#pragma parameter"); at != std::string::npos; at = code.find("#pragma parameter", at))
+        code.erase(at, code.find('\n', at) - at);
     const char* source = code.c_str();
     GLuint shader = glCreateShader(type);
     glShaderSource(shader, 1, &source, nullptr);

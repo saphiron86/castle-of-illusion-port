@@ -194,7 +194,7 @@ if(COI_TIMING_LOG)
 endif()
 # The version the update check compares with GitHub's newest release (keep it in step with
 # versionName in android/app/build.gradle).
-target_compile_definitions(coi PRIVATE COI_VERSION="0.9.0-beta")
+target_compile_definitions(coi PRIVATE COI_VERSION="0.9.1-beta")
 if(WIN32)
     target_link_libraries(coi PRIVATE winhttp)
     target_link_options(coi PRIVATE $<$<CONFIG:Release>:/MAP>)      # coi.map: to read crash reports with
